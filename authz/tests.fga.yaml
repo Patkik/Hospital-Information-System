@@ -1,0 +1,280 @@
+name: HIS OpenFGA Schema 1.1 Shift-Bound & Multi-Tenant ReBAC Tests
+model_file: ./model.fga
+
+tuples:
+  # Tenants and memberships
+  - user: user:admin_a
+    relation: admin
+    object: tenant:hosp-a
+  - user: user:nurse_a
+    relation: member
+    object: tenant:hosp-a
+  - user: user:nurse_er
+    relation: member
+    object: tenant:hosp-a
+  - user: user:dr_smith
+    relation: member
+    object: tenant:hosp-a
+  - user: user:pharm_a
+    relation: member
+    object: tenant:hosp-a
+  - user: user:pharm_a
+    relation: pharmacist
+    object: tenant:hosp-a
+  - user: user:outsider_b
+    relation: member
+    object: tenant:hosp-b
+
+  # Wards and shifts in tenant:hosp-a
+  - user: tenant:hosp-a
+    relation: tenant
+    object: ward:icu-1
+  - user: shift:icu-day-1
+    relation: active_shift
+    object: ward:icu-1
+  - user: tenant:hosp-a
+    relation: tenant
+    object: shift:icu-day-1
+  - user: ward:icu-1
+    relation: ward
+    object: shift:icu-day-1
+
+  - user: tenant:hosp-a
+    relation: tenant
+    object: ward:er-1
+  - user: shift:er-day-1
+    relation: active_shift
+    object: ward:er-1
+  - user: tenant:hosp-a
+    relation: tenant
+    object: shift:er-day-1
+  - user: ward:er-1
+    relation: ward
+    object: shift:er-day-1
+
+  # Patient charts, orders, and MAR entries
+  - user: tenant:hosp-a
+    relation: tenant
+    object: patient_chart:mrn-1001
+  - user: ward:icu-1
+    relation: ward
+    object: patient_chart:mrn-1001
+
+  - user: tenant:hosp-a
+    relation: tenant
+    object: patient_chart:mrn-2002
+  - user: ward:er-1
+    relation: ward
+    object: patient_chart:mrn-2002
+
+  - user: tenant:hosp-a
+    relation: tenant
+    object: order:ord-1001
+  - user: patient_chart:mrn-1001
+    relation: patient_chart
+    object: order:ord-1001
+
+  - user: tenant:hosp-a
+    relation: tenant
+    object: mar_entry:mar-1001
+  - user: patient_chart:mrn-1001
+    relation: patient_chart
+    object: mar_entry:mar-1001
+  - user: order:ord-1001
+    relation: order
+    object: mar_entry:mar-1001
+
+tests:
+  - name: ward_sign_in_grants_active_8h_shift_access
+    description: "Nurse signed into an 8-hour ICU shift can view/edit ICU charts and MAR entries, cannot delete/share or edit prescriber orders, and cannot view ER charts."
+    tuples:
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+    check:
+      - user: user:nurse_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_edit: true
+          can_delete: false
+          can_share: false
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_edit: true
+          can_delete: false
+          can_share: false
+      - user: user:nurse_a
+        object: order:ord-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_edit: false
+          can_delete: false
+          can_share: false
+      - user: user:nurse_a
+        object: patient_chart:mrn-2002
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+    list_objects:
+      - user: user:nurse_a
+        type: patient_chart
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view:
+            - patient_chart:mrn-1001
+          can_edit:
+            - patient_chart:mrn-1001
+
+  - name: shift_window_expiry_fails_closed_at_8h_boundary
+    description: "Once 8 hours (28800s) elapse, shift-bound clinical access automatically denies fail-closed."
+    tuples:
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+    check:
+      - user: user:nurse_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T15:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+          can_delete: false
+          can_share: false
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T15:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+
+  - name: ward_sign_out_revokes_access_immediately
+    description: "After transactional Sign-Out deletes the shift tuple, access is revoked immediately even inside the original 8-hour window."
+    check:
+      - user: user:nurse_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+          can_delete: false
+          can_share: false
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:nurse_a
+        object: order:ord-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+
+  - name: contextual_prescriber_shift_grants_order_edit
+    description: "Per-test shift tuple for an active prescriber on ICU shift grants order editing within shift window."
+    tuples:
+      - user: user:dr_smith
+        relation: prescriber
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+    check:
+      - user: user:dr_smith
+        object: order:ord-1001
+        context:
+          current_time: "2026-06-01T10:30:00Z"
+        assertions:
+          can_view: true
+          can_edit: true
+          can_delete: false
+          can_share: false
+
+  - name: cross_tenant_and_cross_ward_isolation_fail_closed
+    description: "A user outside tenant:hosp-a is denied even if erroneously assigned a shift tuple; an ER nurse cannot access ICU charts."
+    tuples:
+      - user: user:outsider_b
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+      - user: user:nurse_er
+        relation: clinician
+        object: shift:er-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+    check:
+      - user: user:outsider_b
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+          can_delete: false
+          can_share: false
+      - user: user:outsider_b
+        object: order:ord-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:nurse_er
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:nurse_er
+        object: patient_chart:mrn-2002
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_edit: true
+      - user: user:admin_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_delete: true
+          can_share: true

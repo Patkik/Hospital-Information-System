@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Environment and secrets (never commit credentials or keys)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# Local IDE / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

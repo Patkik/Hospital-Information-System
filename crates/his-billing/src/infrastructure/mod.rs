@@ -1,0 +1,38 @@
+//! PostgreSQL RLS and Envelope Encryption infrastructure contracts for `his-billing`.
+
+use crate::domain::{BillingAccountId, BillingAccountRepository, BillingDomainError, TenantId};
+
+/// Owned PostgreSQL schema for `his-billing` tables.
+pub const OWNED_SCHEMA: &str = "billing";
+
+/// Parameterized PostgreSQL statement binding fail-closed tenant RLS.
+pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
+
+/// Envelope Encryption (KEK/DEK) contract for payer subscriber/guarantor identifiers.
+pub trait EnvelopeCipher: Send + Sync {
+    fn encrypt_phi(
+        &self,
+        tenant_id: TenantId,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, BillingDomainError>;
+
+    fn decrypt_phi(
+        &self,
+        tenant_id: TenantId,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, BillingDomainError>;
+}
+
+/// Placeholder PostgreSQL repository skeleton pending Phase 2 billing migrations.
+#[derive(Debug, Default)]
+pub struct PostgresBillingAccountRepository;
+
+impl BillingAccountRepository for PostgresBillingAccountRepository {
+    fn account_exists(
+        &self,
+        _tenant_id: TenantId,
+        _account_id: BillingAccountId,
+    ) -> Result<bool, BillingDomainError> {
+        Err(BillingDomainError::PersistenceUnavailable)
+    }
+}

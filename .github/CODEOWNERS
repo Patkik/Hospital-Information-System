@@ -1,0 +1,6 @@
+# Mandatory human security/platform owner review for verification gates and authz models.
+/.githooks/             @security-maintainers
+/.github/workflows/     @security-maintainers
+/.agents/hooks.json     @security-maintainers
+/.agents/hooks/         @security-maintainers
+/authz/                 @security-maintainers

@@ -1,0 +1,27 @@
+#!/usr/bin/env sh
+# READ-ONLY VERIFICATION GATE — DO NOT MODIFY VIA AI AGENTS.
+# Prevents gate tampering, secret/credential commits, and bypasses before delegating to pre-turn.
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_FILES="$(git diff --cached --name-only)"
+
+# Block automated modification of verification gates unless explicitly approved by a human maintainer.
+if [ "${HIS_HUMAN_GATE_OVERRIDE:-0}" != "1" ]; then
+  if printf '%s\n' "$STAGED_FILES" | grep -Eq '^(\.githooks/|\.github/workflows/|\.agents/hooks\.json|\.agents/hooks/)'; then
+    echo "BLOCKED: Verification gate files (.githooks/, .github/workflows/, .agents/hooks*) are read-only for agents." >&2
+    echo "Human maintainers may commit approved gate updates with HIS_HUMAN_GATE_OVERRIDE=1." >&2
+    exit 1
+  fi
+fi
+
+# Block accidental credential or key commits.
+if printf '%s\n' "$STAGED_FILES" | grep -Eq '(^|/)(\.env($|\.[^.]+)|.*\.(pem|key|p12|jks|keystore))$' \
+  && ! printf '%s\n' "$STAGED_FILES" | grep -Eq '^(\.env\.example)$'; then
+  echo "BLOCKED: Potential secret or keystore file staged for commit." >&2
+  exit 1
+fi
+
+exec sh "$REPO_ROOT/.githooks/pre-turn"

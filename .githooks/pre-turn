@@ -1,0 +1,35 @@
+#!/usr/bin/env sh
+# READ-ONLY VERIFICATION GATE — DO NOT MODIFY VIA AI AGENTS.
+# Runs all mandatory Rust and OpenFGA verification gates before turn completion or commit.
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+
+echo "[gate 1/5] cargo fmt --all -- --check"
+cargo fmt --all -- --check
+
+echo "[gate 2/5] cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "[gate 3/5] cargo test --workspace"
+cargo test --workspace
+
+run_fga() {
+  if command -v fga >/dev/null 2>&1; then
+    fga "$@"
+  elif command -v docker >/dev/null 2>&1; then
+    docker run --rm --network none -v "${REPO_ROOT}:/work:ro" -w /work openfga/cli:latest "$@"
+  else
+    echo "ERROR: neither 'fga' CLI nor 'docker' is available to validate OpenFGA models." >&2
+    exit 1
+  fi
+}
+
+echo "[gate 4/5] fga model validate --file authz/model.fga"
+run_fga model validate --file authz/model.fga
+
+echo "[gate 5/5] fga model test --tests authz/tests.fga.yaml"
+run_fga model test --tests authz/tests.fga.yaml
+
+echo "All HIS verification gates passed."

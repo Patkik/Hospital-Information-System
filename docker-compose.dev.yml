@@ -1,0 +1,82 @@
+name: his-dev-stack
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: his-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-his_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-his_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-his_dev}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - his_pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init-rls.sql:/docker-entrypoint-initdb.d/01-init-rls.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-his_admin} -d ${POSTGRES_DB:-his_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - his-dev-net
+
+  openfga-migrate:
+    image: openfga/openfga:v1.23.1
+    container_name: his-openfga-migrate
+    command: migrate
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://${POSTGRES_USER:-his_admin}:${POSTGRES_PASSWORD:-his_dev_password}@postgres:5432/openfga?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - his-dev-net
+
+  openfga:
+    image: openfga/openfga:v1.23.1
+    container_name: his-openfga
+    restart: unless-stopped
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://${POSTGRES_USER:-his_admin}:${POSTGRES_PASSWORD:-his_dev_password}@postgres:5432/openfga?sslmode=disable
+      OPENFGA_DATASTORE_MAX_OPEN_CONNS: 50
+      OPENFGA_PLAYGROUND_ENABLED: "true"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      openfga-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=localhost:8081"]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+    networks:
+      - his-dev-net
+
+  inferno-smart:
+    image: infernoframework/inferno-smart-app-launch:latest
+    container_name: his-inferno-smart
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4567:4567"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:4567/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - his-dev-net
+
+volumes:
+  his_pgdata:
+
+networks:
+  his-dev-net:
+    driver: bridge

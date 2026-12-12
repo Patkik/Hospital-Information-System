@@ -1,0 +1,73 @@
+name: HIS Verification Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-workspace:
+    name: Rust Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint with clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  openfga-authz:
+    name: OpenFGA Model Validation & ReBAC Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate OpenFGA schema 1.1 model
+        run: |
+          docker run --rm --network none \
+            -v "${{ github.workspace }}:/work:ro" \
+            -w /work \
+            openfga/cli:latest \
+            model validate --file authz/model.fga
+
+      - name: Run OpenFGA ReBAC assertion suite
+        run: |
+          docker run --rm --network none \
+            -v "${{ github.workspace }}:/work:ro" \
+            -w /work \
+            openfga/cli:latest \
+            model test --tests authz/tests.fga.yaml
+
+  gate-integrity:
+    name: Verify Non-Bypassable Gate Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assert required verification gates exist
+        run: |
+          test -f .githooks/pre-turn
+          test -f .githooks/pre-commit
+          test -f .github/workflows/ci.yml
+          test -f .github/CODEOWNERS
+          test -f .agents/hooks.json
+          test -f .agents/hooks/protect-gates.mjs

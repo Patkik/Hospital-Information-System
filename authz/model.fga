@@ -1,0 +1,70 @@
+model
+  schema 1.1
+
+type user
+
+type tenant
+  relations
+    define admin: [user]
+    define member: [user] or admin
+    define admitting_clerk: [user]
+    define pharmacist: [user]
+
+type shift
+  relations
+    define tenant: [tenant]
+    define ward: [ward]
+    define clinician: [user with active_shift_window]
+    define prescriber: [user with active_shift_window]
+    define active_member: clinician or prescriber
+
+type ward
+  relations
+    define tenant: [tenant]
+    define charge_nurse: [user]
+    define active_shift: [shift]
+    define active_clinician: active_member from active_shift
+    define active_prescriber: prescriber from active_shift
+    define can_view: (active_clinician or charge_nurse or admin from tenant) and member from tenant
+    define can_edit: (charge_nurse or admin from tenant) and member from tenant
+    define can_delete: admin from tenant
+    define can_share: (charge_nurse or admin from tenant) and member from tenant
+
+type patient_chart
+  relations
+    define tenant: [tenant]
+    define ward: [ward]
+    define attending_physician: [user]
+    define care_team_override: [user with active_shift_window]
+    define external_share_recipient: [user]
+    define ward_clinician: active_clinician from ward
+    define ward_prescriber: active_prescriber from ward
+    define can_view: (attending_physician or care_team_override or external_share_recipient or ward_clinician or charge_nurse from ward or admitting_clerk from tenant or admin from tenant) and member from tenant
+    define can_edit: (attending_physician or care_team_override or ward_clinician) and member from tenant
+    define can_delete: admin from tenant
+    define can_share: (attending_physician or charge_nurse from ward or admin from tenant) and member from tenant
+
+type order
+  relations
+    define tenant: [tenant]
+    define patient_chart: [patient_chart]
+    define ordering_provider: [user]
+    define can_view: (ordering_provider or can_view from patient_chart or pharmacist from tenant) and member from tenant
+    define can_edit: (ordering_provider or ward_prescriber from patient_chart or pharmacist from tenant) and member from tenant
+    define can_delete: (ordering_provider or admin from tenant) and member from tenant
+    define can_share: (ordering_provider or can_share from patient_chart) and member from tenant
+
+type mar_entry
+  relations
+    define tenant: [tenant]
+    define patient_chart: [patient_chart]
+    define order: [order]
+    define administering_nurse: [user]
+    define can_view: (administering_nurse or can_view from patient_chart or pharmacist from tenant) and member from tenant
+    define can_edit: (administering_nurse or ward_clinician from patient_chart) and member from tenant
+    define can_delete: admin from tenant
+    define can_share: (can_share from patient_chart) and member from tenant
+
+condition active_shift_window(current_time: timestamp, shift_start: timestamp, shift_duration: duration) {
+  current_time >= shift_start && current_time < shift_start + shift_duration
+}
