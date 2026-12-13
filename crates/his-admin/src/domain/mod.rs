@@ -8,11 +8,11 @@ use uuid::Uuid;
 /// Registered PhilHealth modules that MUST default to `STAGED_MOCK`.
 pub const PHILHEALTH_MODULES: &[&str] = &[
     "philhealth.ecews",
-    "philhealth.cf1_cf4",
+    "philhealth.cf4_xml",
     "philhealth.eclaims",
     "philhealth.eccsa",
-    "philhealth.case_rates",
-    "philhealth.yakap",
+    "philhealth.acr_rates",
+    "philhealth.yakap_v2",
 ];
 
 /// Strongly-typed tenant boundary identifier (fail-closed: nil UUID is rejected).
@@ -282,5 +282,16 @@ mod tests {
         )
         .expect("sys_admin transition succeeds");
         assert_eq!(audit.to_state, RolloutState::Pilot);
+    }
+
+    #[test]
+    fn philhealth_staged_mock_registry_keys_match_canonical_catalog() {
+        let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111").expect("tenant");
+        assert_eq!(PHILHEALTH_MODULES.len(), 6);
+        for key in PHILHEALTH_MODULES {
+            let parsed = ModuleKey::parse(key).expect("canonical PhilHealth module key");
+            let state = resolve_rollout(&EmptyFlagRepo, tenant, &parsed).expect("resolve");
+            assert_eq!(state, RolloutState::StagedMock);
+        }
     }
 }

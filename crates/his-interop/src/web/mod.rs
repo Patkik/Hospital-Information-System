@@ -202,7 +202,7 @@ async fn yakap_status(headers: HeaderMap) -> Result<Json<YakapStatusPreview>, Ap
         .context("failed to extract tenant context for YAKAP 2.0 status")?;
 
     Ok(Json(YakapStatusPreview {
-        integration: "philhealth.yakap",
+        integration: "philhealth.yakap_v2",
         rollout_state: RolloutState::StagedMock,
         packages: &["KONSULTA", "GAMOT", "LABORATORYO", "SCREEN"],
     }))
@@ -283,6 +283,11 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(yakap.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(yakap.into_body(), 16 * 1024)
+            .await
+            .expect("yakap body bytes");
+        let body_str = std::str::from_utf8(&body_bytes).expect("utf8");
+        assert!(body_str.contains("philhealth.yakap_v2"));
     }
 
     #[tokio::test]

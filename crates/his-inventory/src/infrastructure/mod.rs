@@ -5,6 +5,9 @@ use crate::domain::{InventoryDomainError, InventoryItemId, InventoryRepository, 
 /// Owned PostgreSQL schema for `his-inventory` tables.
 pub const OWNED_SCHEMA: &str = "inventory";
 
+/// Owned public-schema PostgreSQL tables for `his-inventory`.
+pub const OWNED_TABLES: &[&str] = &["pharmacy_med_lots", "medical_devices"];
+
 /// Parameterized PostgreSQL statement binding fail-closed tenant RLS.
 pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
 

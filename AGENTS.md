@@ -8,12 +8,15 @@
 1. **Read the Relevant Specification Before Any Implementation:**
    - Agents **must** read the authoritative documentation for the subsystem they are modifying before writing code, migrations, or UI components. Never guess table names, OpenFGA relations, Axum routes, or PhilHealth field rules from memory.
    - **Authoritative Specifications Present in Repo (`docs/`):** Specs define **WHAT** to build; this `AGENTS.md` defines the non-negotiable **HOW**:
+     - [Complete Master Documentation (27-page volume)](docs/his-complete-master-documentation.pdf)
      - [Setup & Architecture Blueprint](docs/his-complete-setup-blueprint.pdf)
      - [Complete Workflow, Features & 52 Subfeatures](docs/his-complete-workflow-features.pdf)
      - [Reference UI & Design Handoff](docs/his-ui-design-handoff.pdf)
      - [Patient Chart Workspace Mockup](docs/his_patient_chart_workspace_mockup.png)
+     - [Reference OpenFGA ReBAC Model](docs/authz-model.fga) & [Reference OpenFGA Policy Tests](docs/authz-tests.fga.yaml)
+     - [Reference PostgreSQL RLS Migration](docs/his-database-migrations.sql)
+     - [Reference BFF Authz & TenantTx](docs/his-bff-authz-rls.rs)
    - **Pending v2 Specifications (not yet in repo; request from maintainers, never guess):**
-     - `his-complete-master-documentation.pdf` (27-page compiled volume)
      - `his-architecture-documentation-v2.pdf`
      - `his-database-documentation-v2.pdf`
      - `his-frontend-documentation-v2.pdf`
@@ -32,6 +35,7 @@
        - [.agents/skills/epic-frontend-tauri/SKILL.md](.agents/skills/epic-frontend-tauri/SKILL.md) — Tauri desktop, responsive tablet layouts, Epic Hyperspace reference vs. sample UI, and tab-isolated state.
 3. **Reference Code & CI Gates:**
    - Check [Cargo.toml](Cargo.toml), [tenant_tx.rs](crates/his-core/src/infrastructure/tenant_tx.rs), [envelope.rs](crates/his-core/src/infrastructure/envelope.rs), [token_broker.rs](crates/his-core/src/infrastructure/token_broker.rs), `crates/his-bff/src/`, [his-database-migrations.sql](migrations/his-database-migrations.sql), [model.fga](authz/model.fga), [tests.fga.yaml](authz/tests.fga.yaml), and [ci.yml](.github/workflows/ci.yml) to align new code with existing patterns and CI checks.
+   - `migrations/his-database-migrations.sql` and `authz/model.fga` are the canonical reconciled artifacts superseding minor snapshot deltas in `docs/` (`tenants.id`, `admin_module_registry.default_mode`, `active_shift_window` CEL conditions, and `and member from tenant` fail-closed isolation).
 4. **Documentation-Code Synchronization:**
    - If implementation requirements reveal a gap or conflict with the documentation, document the discrepancy and update the corresponding specification before closing the task.
    - For external Epic FHIR R4 / SMART App Launch API details, consult `open-epic-mcp` (`https://mcp.open.epic.com`) strictly for public documentation—never transmit PHI.

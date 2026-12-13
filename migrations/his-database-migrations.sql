@@ -1,404 +1,391 @@
--- HIS Core Database Migrations (public schema, idempotent, fail-closed tenant_id RLS).
+-- ============================================================================
+-- Hospital Management System (HIS) - PostgreSQL 16+ Migration Script
+-- Architecture: Evolutionary Modular Monolith + Fail-Closed Multi-Tenant RLS
+-- Compliance: Envelope Encryption (KEK/DEK), SMART v2.2.0, PhilHealth (PH)
+-- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 1. Hospital Tenant Root Registry
+-- ----------------------------------------------------------------------------
+-- 0. CORE TENANCY & SYSTEM ADMIN FEATURE-FLAG CONTROL PLANE (sys_admin)
+-- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.tenants (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    name text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    hospital_code   text NOT NULL UNIQUE,
+    hospital_name   text NOT NULL,
+    philhealth_pmcc text,                       -- PhilHealth Accreditation Number (HCI)
+    kms_kek_arn     text NOT NULL,              -- Per-tenant KEK (BYOK supported)
+    isolation_tier  text NOT NULL DEFAULT 'TIER1_RLS'
+                    CHECK (isolation_tier IN ('TIER1_RLS', 'TIER2_SCHEMA', 'TIER3_SILO')),
+    created_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- 2. Admin Module Registry (all PhilHealth modules MUST default to STAGED_MOCK)
 CREATE TABLE IF NOT EXISTS public.admin_module_registry (
-    module_key text PRIMARY KEY CHECK (module_key ~ '^[a-z0-9_]+(\.[a-z0-9_]+)+$'),
-    description text NOT NULL,
-    default_mode text NOT NULL DEFAULT 'STAGED_MOCK'
-        CHECK (default_mode IN ('STAGED_MOCK', 'PILOT', 'LIVE'))
+    module_key      text PRIMARY KEY CHECK (module_key ~ '^[a-z0-9_]+(\.[a-z0-9_]+)+$'),
+    display_name    text NOT NULL,
+    domain_crate    text NOT NULL,
+    description     text NOT NULL,
+    default_mode    text NOT NULL DEFAULT 'STAGED_MOCK'
+                    CHECK (default_mode IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
+    created_at      timestamptz NOT NULL DEFAULT now()
 );
 
-INSERT INTO public.admin_module_registry (module_key, description, default_mode)
-VALUES
-    ('philhealth.ecews', 'PhilHealth eCEWS eligibility verification bridge', 'STAGED_MOCK'),
-    ('philhealth.cf1_cf4', 'PhilHealth Claim Form 1-4 clinical summary and MAR rollup', 'STAGED_MOCK'),
-    ('philhealth.eclaims', 'PhilHealth eClaims submission and RA 10173/8792 cipher wrapping', 'STAGED_MOCK'),
-    ('philhealth.eccsa', 'PhilHealth eCCSA upload validation codes (ECAV_1_1 / ECAV_1_2)', 'STAGED_MOCK'),
-    ('philhealth.case_rates', 'PhilHealth All Case Rates ICD-10 / RVS Facility vs PF split', 'STAGED_MOCK'),
-    ('philhealth.yakap', 'PhilHealth YAKAP API 2.0 primary care benefits', 'STAGED_MOCK')
+-- Seed staged PhilHealth modules (all MUST default to STAGED_MOCK)
+INSERT INTO public.admin_module_registry (module_key, display_name, domain_crate, description, default_mode) VALUES
+    ('philhealth.ecews',     'PhilHealth eCEWS Eligibility',   'his-admitting', 'Real-time eClaims Eligibility Web Service replacing manual PBEF', 'STAGED_MOCK'),
+    ('philhealth.cf4_xml',   'PhilHealth CF4 Clinical XML',    'his-charting',  'Claim Form 4 HPI, PE, Course in Ward & MAR drug cost serialization', 'STAGED_MOCK'),
+    ('philhealth.eclaims',   'PhilHealth eClaims Submission',  'his-billing',   'Encrypted eClaims submission and RA 10173/8792 cipher wrapping', 'STAGED_MOCK'),
+    ('philhealth.eccsa',     'PhilHealth eCCSA Cloud Storage', 'his-billing',   'Encrypted multipart attachment & CF4 XML upload validation (ECAV_1_1 / ECAV_1_2)', 'STAGED_MOCK'),
+    ('philhealth.acr_rates', 'All Case Rates (ICD-10 / RVS)',  'his-billing',   'Annex A/B 1st & 2nd Case Rate Health Facility vs. PF split', 'STAGED_MOCK'),
+    ('philhealth.yakap_v2',  'PhilHealth YAKAP API 2.0',       'his-interop',   'Konsulta, GAMOT, Laboratoryo & Cancer Screening (Jan 1, 2027)', 'STAGED_MOCK')
 ON CONFLICT (module_key) DO NOTHING;
 
--- 3. Tenant-Scoped Feature Flags
 CREATE TABLE IF NOT EXISTS public.tenant_feature_flags (
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    module_key text NOT NULL REFERENCES public.admin_module_registry(module_key),
-    rollout_state text NOT NULL DEFAULT 'STAGED_MOCK'
-        CHECK (rollout_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
-    updated_by text NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now(),
+    flag_id         uuid NOT NULL DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    module_key      text NOT NULL REFERENCES public.admin_module_registry(module_key),
+    is_enabled      boolean NOT NULL DEFAULT false,
+    rollout_state   text NOT NULL DEFAULT 'STAGED_MOCK'
+                    CHECK (rollout_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
+    endpoint_url    text,
+    updated_by      text NOT NULL,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, module_key)
 );
 
-ALTER TABLE public.tenant_feature_flags ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.tenant_feature_flags FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public'
-          AND tablename = 'tenant_feature_flags'
-          AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.tenant_feature_flags
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 4. Immutable Admin Feature Flag Audit Log
 CREATE TABLE IF NOT EXISTS public.admin_feature_flag_audit (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    module_key text NOT NULL REFERENCES public.admin_module_registry(module_key),
-    from_state text CHECK (from_state IS NULL OR from_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
-    to_state text NOT NULL CHECK (to_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
-    actor text NOT NULL,
-    at timestamptz NOT NULL DEFAULT now()
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    module_key      text NOT NULL REFERENCES public.admin_module_registry(module_key),
+    from_state      text CHECK (from_state IS NULL OR from_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
+    to_state        text NOT NULL CHECK (to_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
+    actor           text NOT NULL,
+    at              timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.admin_feature_flag_audit ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.admin_feature_flag_audit FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public'
-          AND tablename = 'admin_feature_flag_audit'
-          AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.admin_feature_flag_audit
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 5. Single-Flight SMART OAuth Connections (his-core SmartTokenBroker)
-CREATE TABLE IF NOT EXISTS public.oauth_connections (
-    connection_id uuid PRIMARY KEY,
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    token_version bigint NOT NULL DEFAULT 0,
-    expires_at timestamptz NOT NULL,
-    granted_scopes text NOT NULL,
-    ciphertext_tokens bytea NOT NULL,
-    wrapped_dek bytea NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
-ALTER TABLE public.oauth_connections ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.oauth_connections FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public'
-          AND tablename = 'oauth_connections'
-          AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.oauth_connections
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 6. OAuth Refresh Token Family Tracking (RFC 9700 reuse revocation)
-CREATE TABLE IF NOT EXISTS public.refresh_tokens (
-    id uuid PRIMARY KEY,
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    connection_id uuid NOT NULL REFERENCES public.oauth_connections(connection_id),
-    family_id uuid NOT NULL,
-    status text NOT NULL CHECK (status IN ('active', 'rotated', 'revoked'))
-);
-
-ALTER TABLE public.refresh_tokens ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.refresh_tokens FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public'
-          AND tablename = 'refresh_tokens'
-          AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.refresh_tokens
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 7. SMART Backend Services private_key_jwt jti Replay Guard
-CREATE TABLE IF NOT EXISTS public.smart_jti_replay (
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    jti text NOT NULL,
-    expires_at timestamptz NOT NULL,
-    PRIMARY KEY (tenant_id, jti)
-);
-
-ALTER TABLE public.smart_jti_replay ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.smart_jti_replay FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public'
-          AND tablename = 'smart_jti_replay'
-          AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.smart_jti_replay
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 8. Patient Charts (his-admitting; passwordless MRN + encounter CSN + PhilHealth PIN)
-CREATE TABLE IF NOT EXISTS public.patient_charts (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    mrn text NOT NULL,
-    encounter_csn text NOT NULL,
-    demographics_ciphertext bytea NOT NULL,
-    demographics_wrapped_dek bytea NOT NULL,
-    philhealth_pin text CHECK (philhealth_pin IS NULL OR philhealth_pin ~ '^\d{2}-\d{9}-\d$'),
-    created_at timestamptz NOT NULL DEFAULT now(),
+-- ----------------------------------------------------------------------------
+-- 1. ADMITTING & PHILHEALTH MEMBERSHIP (his-admitting)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.patient_records (
+    patient_id      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    mrn             text NOT NULL,              -- Longitudinal MRN#
+    wrapped_dek     bytea NOT NULL,             -- KMS-wrapped AES-256 DEK
+    ciphertext_phi  bytea NOT NULL,             -- Encrypted demographics (Name, DOB, Address)
+    created_at      timestamptz NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, mrn)
 );
 
-ALTER TABLE public.patient_charts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.patient_charts FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'patient_charts' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.patient_charts
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 9. Ward Shifts (his-charting; 8h 28800s or 12h 43200s Sign-In/Sign-Out)
-CREATE TABLE IF NOT EXISTS public.ward_shifts (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    unit_slug text NOT NULL,
-    clinician_user_id text NOT NULL,
-    shift_duration_seconds integer NOT NULL CHECK (shift_duration_seconds IN (28800, 43200)),
-    started_at timestamptz NOT NULL DEFAULT now(),
-    signed_out_at timestamptz
+CREATE TABLE IF NOT EXISTS public.encounters (
+    encounter_id    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    patient_id      uuid NOT NULL REFERENCES public.patient_records(patient_id),
+    account_no      text NOT NULL,              -- Encounter-specific Account # / CSN
+    ward_code       text NOT NULL,
+    room_bed        text,
+    attending_id    uuid,
+    admitted_at     timestamptz NOT NULL DEFAULT now(),
+    discharged_at   timestamptz,
+    UNIQUE (tenant_id, account_no)
 );
 
-ALTER TABLE public.ward_shifts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.ward_shifts FORCE ROW LEVEL SECURITY;
+CREATE TABLE IF NOT EXISTS public.philhealth_memberships (
+    membership_id   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    patient_id      uuid NOT NULL REFERENCES public.patient_records(patient_id),
+    pin_2_9_1       text NOT NULL CHECK (pin_2_9_1 ~ '^\d{2}-\d{9}-\d$'),
+    member_category text NOT NULL,
+    employer_pen    text CHECK (employer_pen IS NULL OR employer_pen ~ '^\d{2}-\d{9}-\d$'),
+    is_dependent    boolean NOT NULL DEFAULT false,
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
 
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'ward_shifts' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.ward_shifts
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
+CREATE TABLE IF NOT EXISTS public.ecews_verifications (
+    verification_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    membership_id   uuid NOT NULL REFERENCES public.philhealth_memberships(membership_id),
+    is_eligible     text NOT NULL CHECK (is_eligible IN ('YES', 'NO', 'MOCK_YES')),
+    tracking_ref_no text,                       -- Eliminates manual PBEF attachment when YES
+    verified_at     timestamptz NOT NULL DEFAULT now()
+);
 
--- 10. Clinical Orders & MAR Entries (his-orders-mar; double-scan verified)
+-- ----------------------------------------------------------------------------
+-- 2. CHARTING, WARDS, SHIFTS & FLOWSHEETS (his-charting)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.wards (
+    ward_id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    ward_code       text NOT NULL,              -- e.g. 'MS-1', 'ICU', 'OB', 'OR'
+    ward_name       text NOT NULL,
+    UNIQUE (tenant_id, ward_code)
+);
+
+CREATE TABLE IF NOT EXISTS public.shift_assignments (
+    shift_id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    ward_id         uuid NOT NULL REFERENCES public.wards(ward_id),
+    clinician_id    uuid NOT NULL,
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    shift_duration_seconds integer NOT NULL DEFAULT 28800 CHECK (shift_duration_seconds IN (28800, 43200)),
+    signed_in_at    timestamptz NOT NULL DEFAULT now(),
+    shift_ends_at   timestamptz NOT NULL DEFAULT (now() + interval '8 hours'),
+    signed_out_at   timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS public.flowsheet_entries (
+    entry_id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    sub_tab         text NOT NULL CHECK (sub_tab IN ('VITALS', 'IO', 'ASSESSMENT', 'DAILY_CARES', 'DRAINS_WOUNDS', 'IV_ASSESSMENT')),
+    interval_bucket text NOT NULL,              -- '1min', '5min', '15min', '1Hr', '4Hr', '24Hr'
+    macro_verified  boolean NOT NULL DEFAULT false,
+    recorded_by     uuid NOT NULL,
+    recorded_at     timestamptz NOT NULL DEFAULT now(),
+    wrapped_dek     bytea NOT NULL,
+    ciphertext_data bytea NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.clinical_notes (
+    note_id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    note_type       text NOT NULL,              -- 'HPI', 'COURSE_IN_WARD', 'PROGRESS', 'DISCHARGE'
+    author_id       uuid NOT NULL,
+    signed_at       timestamptz,
+    wrapped_dek     bytea NOT NULL,
+    ciphertext_body bytea NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 3. ORDERS, SPECIMENS & DOUBLE-SCAN MAR (his-orders-mar)
+-- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.clinical_orders (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    patient_chart_id uuid NOT NULL REFERENCES public.patient_charts(id),
-    catalog_code text NOT NULL,
-    department text NOT NULL,
-    status text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+    order_id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    department      text NOT NULL CHECK (department IN ('PHARMACY', 'LAB', 'IMAGING', 'DIETARY', 'NURSING')),
+    order_form      text,                       -- 'TABLET', 'LIQUID', 'IV', 'DIET', 'LAB'
+    status          text NOT NULL DEFAULT 'PLACED',
+    ordered_by      uuid NOT NULL,
+    ordered_at      timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.clinical_orders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.clinical_orders FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'clinical_orders' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.clinical_orders
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
-CREATE TABLE IF NOT EXISTS public.mar_entries (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    order_id uuid NOT NULL REFERENCES public.clinical_orders(id),
-    patient_wristband_scanned boolean NOT NULL DEFAULT false,
-    medication_barcode_scanned boolean NOT NULL DEFAULT false,
-    administered_by text,
-    administered_at timestamptz
+CREATE TABLE IF NOT EXISTS public.specimen_tracking (
+    specimen_id     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    order_id        uuid NOT NULL REFERENCES public.clinical_orders(order_id),
+    barcode_label   text NOT NULL,
+    stage           text NOT NULL CHECK (stage IN ('ORDER_PLACED', 'SPECIMEN_COLLECTED', 'LAB_PROCESSING', 'RESULTED')),
+    updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.mar_entries ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.mar_entries FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'mar_entries' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.mar_entries
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 11. Segregated Inventory Tables (his-inventory; Pharmacy vs Medical Devices)
-CREATE TABLE IF NOT EXISTS public.inventory_pharmacy_items (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    ndc_code text NOT NULL,
-    lot_number text NOT NULL,
-    expires_on date NOT NULL,
-    quantity_on_hand integer NOT NULL CHECK (quantity_on_hand >= 0)
+CREATE TABLE IF NOT EXISTS public.mar_administrations (
+    mar_id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    order_id        uuid NOT NULL REFERENCES public.clinical_orders(order_id),
+    encounter_id    uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    wristband_scan  timestamptz NOT NULL,
+    med_label_scan  timestamptz NOT NULL,
+    administered_by uuid NOT NULL,
+    administered_at timestamptz NOT NULL DEFAULT now(),
+    unit_cost_php   numeric(12, 2) NOT NULL DEFAULT 0.00 CHECK (unit_cost_php >= 0)
 );
 
-ALTER TABLE public.inventory_pharmacy_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.inventory_pharmacy_items FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'inventory_pharmacy_items' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.inventory_pharmacy_items
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
-CREATE TABLE IF NOT EXISTS public.inventory_medical_devices (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    asset_tag text NOT NULL,
-    chip_serial text NOT NULL,
-    department text NOT NULL,
-    next_maintenance_on date NOT NULL
+-- ----------------------------------------------------------------------------
+-- 4. SEGREGATED INVENTORY: PHARMACY VS. MEDICAL DEVICES (his-inventory)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.pharmacy_med_lots (
+    lot_id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    drug_code       text NOT NULL,
+    generic_name    text NOT NULL,
+    dosage_form     text NOT NULL,
+    qty_on_hand     integer NOT NULL DEFAULT 0 CHECK (qty_on_hand >= 0),
+    expires_at      date NOT NULL,              -- Expiration alerts routed strictly to Pharmacy
+    updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.inventory_medical_devices ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.inventory_medical_devices FORCE ROW LEVEL SECURITY;
+CREATE TABLE IF NOT EXISTS public.medical_devices (
+    device_id       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    asset_tag_qr    text NOT NULL,              -- QR code or RFID chip scanned during room audits
+    chip_serial     text NOT NULL DEFAULT '',
+    device_name     text NOT NULL,
+    room_code       text,
+    next_service_at date NOT NULL,              -- Service alerts routed strictly to Maintenance
+    UNIQUE (tenant_id, asset_tag_qr)
+);
 
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'inventory_medical_devices' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.inventory_medical_devices
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
-
--- 12. Billing Accounts & PhilHealth Claims (his-billing; exact integer cents + STAGED_MOCK default)
+-- ----------------------------------------------------------------------------
+-- 5. BILLING, DIAGNOSIS POINTER LINKING & PHILHEALTH CLAIMS (his-billing)
+-- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.billing_accounts (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    patient_chart_id uuid NOT NULL REFERENCES public.patient_charts(id),
+    account_id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           uuid NOT NULL REFERENCES public.tenants(id),
+    encounter_id        uuid NOT NULL REFERENCES public.encounters(encounter_id),
     total_charges_cents bigint NOT NULL DEFAULT 0 CHECK (total_charges_cents >= 0),
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at          timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.billing_accounts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.billing_accounts FORCE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'billing_accounts' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.billing_accounts
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
-END
-$$;
+CREATE TABLE IF NOT EXISTS public.philhealth_acr_rates (
+    acr_id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    code_system     text NOT NULL CHECK (code_system IN ('ICD10', 'RVS')),
+    code_value      text NOT NULL,
+    case_rate_php   numeric(12, 2) NOT NULL CHECK (case_rate_php >= 0),
+    facility_fee    numeric(12, 2) NOT NULL CHECK (facility_fee >= 0),
+    prof_fee        numeric(12, 2) NOT NULL CHECK (prof_fee >= 0),
+    CHECK (facility_fee + prof_fee = case_rate_php)
+);
 
 CREATE TABLE IF NOT EXISTS public.philhealth_claims (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL REFERENCES public.tenants(id),
-    billing_account_id uuid NOT NULL REFERENCES public.billing_accounts(id),
-    facility_fee_cents bigint NOT NULL DEFAULT 0 CHECK (facility_fee_cents >= 0),
-    professional_fee_cents bigint NOT NULL DEFAULT 0 CHECK (professional_fee_cents >= 0),
-    ecews_tracking_ref text,
-    eccsa_code text CHECK (eccsa_code IS NULL OR eccsa_code IN ('ECAV_1_1', 'ECAV_1_2')),
-    discharge_date date NOT NULL,
-    cf4_ciphertext bytea NOT NULL,
-    cf4_wrapped_dek bytea NOT NULL,
-    rollout_state text NOT NULL DEFAULT 'STAGED_MOCK'
-        CHECK (rollout_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
-    created_at timestamptz NOT NULL DEFAULT now()
+    claim_id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id               uuid NOT NULL REFERENCES public.tenants(id),
+    billing_account_id      uuid NOT NULL REFERENCES public.billing_accounts(account_id),
+    encounter_id            uuid NOT NULL REFERENCES public.encounters(encounter_id),
+    first_case_code         text,               -- ICD-10 or RVS
+    second_case_code        text,
+    facility_fee_cents      bigint NOT NULL DEFAULT 0 CHECK (facility_fee_cents >= 0),
+    professional_fee_cents  bigint NOT NULL DEFAULT 0 CHECK (professional_fee_cents >= 0),
+    cf1_status              text NOT NULL DEFAULT 'DRAFT',
+    cf2_status              text NOT NULL DEFAULT 'DRAFT',
+    cf4_xml_status          text NOT NULL DEFAULT 'PENDING',
+    discharge_date          date,
+    filing_deadline         date,               -- 60 calendar days post-discharge
+    claim_status            text NOT NULL DEFAULT 'STAGED'
+                            CHECK (claim_status IN ('STAGED', 'TRANSMITTED', 'RTH', 'DENIED', 'GOOD', 'PAID')),
+    rollout_state           text NOT NULL DEFAULT 'STAGED_MOCK'
+                            CHECK (rollout_state IN ('STAGED_MOCK', 'PILOT', 'LIVE')),
+    receipt_ticket          text,
+    cf4_ciphertext          bytea,
+    cf4_wrapped_dek         bytea,
+    created_at              timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.philhealth_claims ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.philhealth_claims FORCE ROW LEVEL SECURITY;
+CREATE TABLE IF NOT EXISTS public.philhealth_eccsa_uploads (
+    upload_id       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    claim_id        uuid NOT NULL REFERENCES public.philhealth_claims(claim_id),
+    doc_type        text NOT NULL CHECK (doc_type IN ('CF4_XML', 'CSF', 'ESOA', 'OPERATIVE', 'LAB_RESULT')),
+    cipher_key_id   text NOT NULL,
+    cloud_dl_url    text,
+    validation_code text CHECK (validation_code IS NULL OR validation_code IN ('ECAV_1_1', 'ECAV_1_2')),
+    uploaded_at     timestamptz NOT NULL DEFAULT now()
+);
 
+-- ----------------------------------------------------------------------------
+-- 6. INTEROPERABILITY, YAKAP 2.0 & MULTI-POD OAUTH TOKEN BROKER (his-interop)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.philhealth_yakap_encounters (
+    yakap_id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    patient_id      uuid NOT NULL REFERENCES public.patient_records(patient_id),
+    service_pillar  text NOT NULL CHECK (service_pillar IN ('KONSULTA', 'GAMOT', 'LABORATORYO', 'CANCER_SCREEN')),
+    pcu_txn_no      text,
+    tranche_no      smallint NOT NULL DEFAULT 1 CHECK (tranche_no IN (1, 2, 3)),
+    recorded_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.epic_connections (
+    connection_id    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        uuid NOT NULL REFERENCES public.tenants(id),
+    epic_environment text NOT NULL CHECK (epic_environment IN ('SANDBOX', 'NON_PROD', 'PRODUCTION')),
+    iss_url          text NOT NULL,
+    client_id        text NOT NULL,
+    jwks_kid         text NOT NULL,
+    UNIQUE (tenant_id, epic_environment, iss_url)
+);
+
+CREATE TABLE IF NOT EXISTS public.oauth_connections (
+    connection_id     uuid PRIMARY KEY,
+    tenant_id         uuid NOT NULL REFERENCES public.tenants(id),
+    epic_conn_id      uuid REFERENCES public.epic_connections(connection_id),
+    token_version     bigint NOT NULL DEFAULT 1, -- CAS fencing under SELECT ... FOR UPDATE
+    expires_at        timestamptz NOT NULL,
+    granted_scopes    text NOT NULL,
+    ciphertext_tokens bytea NOT NULL,
+    wrapped_dek       bytea NOT NULL,
+    updated_at        timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.refresh_tokens (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id         uuid NOT NULL REFERENCES public.tenants(id),
+    connection_id     uuid NOT NULL REFERENCES public.oauth_connections(connection_id),
+    family_id         uuid NOT NULL,
+    token_hash        text UNIQUE,
+    parent_hash       text,
+    status            text NOT NULL CHECK (status IN ('active', 'rotated', 'revoked')),
+    issued_at         timestamptz NOT NULL DEFAULT now(),
+    rotated_at        timestamptz,
+    family_expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days'),
+    last_used_at      timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS public.smart_jti_replay (
+    tenant_id       uuid NOT NULL REFERENCES public.tenants(id),
+    jti             text NOT NULL,
+    expires_at      timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, jti)
+);
+
+-- ----------------------------------------------------------------------------
+-- 7. FAIL-CLOSED ROW-LEVEL SECURITY (ENABLE + FORCE RLS ON ALL 24 TENANT TABLES)
+-- ----------------------------------------------------------------------------
 DO $$
+DECLARE
+    tbl text;
+    tenant_tables text[] := ARRAY[
+        'tenant_feature_flags',
+        'admin_feature_flag_audit',
+        'patient_records',
+        'encounters',
+        'philhealth_memberships',
+        'ecews_verifications',
+        'wards',
+        'shift_assignments',
+        'flowsheet_entries',
+        'clinical_notes',
+        'clinical_orders',
+        'specimen_tracking',
+        'mar_administrations',
+        'pharmacy_med_lots',
+        'medical_devices',
+        'billing_accounts',
+        'philhealth_acr_rates',
+        'philhealth_claims',
+        'philhealth_eccsa_uploads',
+        'philhealth_yakap_encounters',
+        'epic_connections',
+        'oauth_connections',
+        'refresh_tokens',
+        'smart_jti_replay'
+    ];
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'public' AND tablename = 'philhealth_claims' AND policyname = 'tenant_isolation'
-    ) THEN
-        CREATE POLICY tenant_isolation ON public.philhealth_claims
-            FOR ALL
-            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
-            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
-    END IF;
+    FOREACH tbl IN ARRAY tenant_tables LOOP
+        EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', tbl);
+        EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY;', tbl);
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies
+            WHERE schemaname = 'public'
+              AND tablename = tbl
+              AND policyname = 'tenant_isolation'
+        ) THEN
+            EXECUTE format(
+                'CREATE POLICY tenant_isolation ON public.%I FOR ALL
+                 USING (tenant_id = NULLIF(current_setting(''app.current_tenant_id'', true), '''')::uuid)
+                 WITH CHECK (tenant_id = NULLIF(current_setting(''app.current_tenant_id'', true), '''')::uuid);',
+                tbl
+            );
+        END IF;
+    END LOOP;
 END
 $$;
 
--- 13. Least-Privilege Application Role Grants (append-only audit log)
+-- ----------------------------------------------------------------------------
+-- 8. LEAST-PRIVILEGE APPLICATION ROLE GRANTS (append-only audit log)
+-- ----------------------------------------------------------------------------
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'his_app') THEN
@@ -408,17 +395,28 @@ BEGIN
             public.admin_module_registry,
             public.tenant_feature_flags,
             public.admin_feature_flag_audit,
+            public.patient_records,
+            public.encounters,
+            public.philhealth_memberships,
+            public.ecews_verifications,
+            public.wards,
+            public.shift_assignments,
+            public.flowsheet_entries,
+            public.clinical_notes,
+            public.clinical_orders,
+            public.specimen_tracking,
+            public.mar_administrations,
+            public.pharmacy_med_lots,
+            public.medical_devices,
+            public.billing_accounts,
+            public.philhealth_acr_rates,
+            public.philhealth_claims,
+            public.philhealth_eccsa_uploads,
+            public.philhealth_yakap_encounters,
+            public.epic_connections,
             public.oauth_connections,
             public.refresh_tokens,
-            public.smart_jti_replay,
-            public.patient_charts,
-            public.ward_shifts,
-            public.clinical_orders,
-            public.mar_entries,
-            public.inventory_pharmacy_items,
-            public.inventory_medical_devices,
-            public.billing_accounts,
-            public.philhealth_claims
+            public.smart_jti_replay
         TO his_app;
         REVOKE UPDATE, DELETE ON public.admin_feature_flag_audit FROM his_app;
     END IF;

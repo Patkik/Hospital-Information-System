@@ -342,19 +342,19 @@ tests:
         relation: member
         object: tenant:hosp-a
       - user: user:clerk_a
-        relation: admitting_clerk
+        relation: admitting_staff
         object: tenant:hosp-a
       - user: user:bill_a
         relation: member
         object: tenant:hosp-a
       - user: user:bill_a
-        relation: billing_staff
+        relation: billing_specialist
         object: tenant:hosp-a
       - user: user:medrec_a
         relation: member
         object: tenant:hosp-a
       - user: user:medrec_a
-        relation: medical_records
+        relation: medical_records_staff
         object: tenant:hosp-a
       - user: user:dr_smith
         relation: attending_physician
@@ -369,6 +369,7 @@ tests:
       - user: user:clerk_a
         object: philhealth_claim:clm-001
         assertions:
+          can_view: true
           can_verify_ecews: true
           can_edit_cf4: false
           can_submit_eclaims: false
@@ -376,18 +377,21 @@ tests:
       - user: user:dr_smith
         object: philhealth_claim:clm-001
         assertions:
+          can_view: true
           can_edit_cf4: true
           can_verify_ecews: false
           can_submit_eclaims: false
       - user: user:bill_a
         object: philhealth_claim:clm-001
         assertions:
+          can_view: true
           can_submit_eclaims: true
           can_verify_ecews: false
           can_archive_csf: false
       - user: user:medrec_a
         object: philhealth_claim:clm-001
         assertions:
+          can_view: true
           can_archive_csf: true
           can_submit_eclaims: false
           can_edit_cf4: false
@@ -468,3 +472,146 @@ tests:
           current_time: "2026-06-01T15:00:00Z"
         assertions:
           can_administer: false
+
+  - name: all_11_roles_fine_grained_chart_capabilities
+    description: "All 11 roles plus patient_self enforce least-privilege chart capabilities, and tenant nurse role alone cannot bypass shift sign-in."
+    tuples:
+      - user: user:patient_1001
+        relation: patient_self
+        object: patient_chart:mrn-1001
+      - user: user:nurse_offshift
+        relation: nurse
+        object: tenant:hosp-a
+      - user: user:diet_a
+        relation: dietitian
+        object: tenant:hosp-a
+      - user: user:lab_a
+        relation: lab_imaging_tech
+        object: tenant:hosp-a
+      - user: user:bill_spec
+        relation: billing_specialist
+        object: tenant:hosp-a
+      - user: user:him_staff
+        relation: medical_records_staff
+        object: tenant:hosp-a
+    check:
+      - user: user:patient_1001
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_print_records: true
+          can_edit: false
+          can_place_orders: false
+          can_view_billing: false
+      - user: user:nurse_offshift
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: false
+          can_chart_flowsheet: false
+      - user: user:diet_a
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_view_dietary: true
+          can_place_orders: false
+          can_verify_meds: false
+      - user: user:lab_a
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_post_lab_results: true
+          can_chart_flowsheet: false
+      - user: user:pharm_a
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_verify_meds: true
+          can_place_orders: false
+      - user: user:bill_spec
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_view_billing: true
+          can_chart_flowsheet: false
+      - user: user:him_staff
+        object: patient_chart:mrn-1001
+        assertions:
+          can_view: true
+          can_print_records: true
+          can_share: true
+          can_edit: false
+
+  - name: tenant_admin_audit_and_ward_roster_shift_claim
+    description: "sys_admin owns tenant flag/audit capabilities, assigned_nurse views ward roster within tenant, shift claiming expires fail-closed, and inventory edits are segregated."
+    tuples:
+      - user: user:sysadm_a
+        relation: sys_admin
+        object: tenant:hosp-a
+      - user: user:nurse_a
+        relation: assigned_nurse
+        object: ward:icu-1
+      - user: user:outsider_b
+        relation: assigned_nurse
+        object: ward:icu-1
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+      - user: user:maint_a
+        relation: maintenance_tech
+        object: tenant:hosp-a
+      - user: tenant:hosp-a
+        relation: tenant
+        object: inventory_item:inv-002
+    check:
+      - user: user:sysadm_a
+        object: tenant:hosp-a
+        assertions:
+          can_manage_flags: true
+          can_view_audit: true
+      - user: user:admin_a
+        object: tenant:hosp-a
+        assertions:
+          can_manage_flags: false
+          can_view_audit: false
+      - user: user:nurse_a
+        object: tenant:hosp-a
+        assertions:
+          can_manage_flags: false
+          can_view_audit: false
+      - user: user:nurse_a
+        object: ward:icu-1
+        assertions:
+          can_view_roster: true
+      - user: user:outsider_b
+        object: ward:icu-1
+        assertions:
+          can_view_roster: false
+      - user: user:nurse_a
+        object: shift:icu-day-1
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_claim_patient: true
+      - user: user:nurse_a
+        object: shift:icu-day-1
+        context:
+          current_time: "2026-06-01T15:00:00Z"
+        assertions:
+          can_claim_patient: false
+      - user: user:pharm_a
+        object: inventory_item:inv-002
+        assertions:
+          can_edit: true
+      - user: user:maint_a
+        object: inventory_item:inv-002
+        assertions:
+          can_edit: true
+      - user: user:nurse_a
+        object: inventory_item:inv-002
+        assertions:
+          can_edit: false

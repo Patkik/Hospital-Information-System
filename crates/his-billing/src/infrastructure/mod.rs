@@ -5,6 +5,14 @@ use crate::domain::{BillingAccountId, BillingAccountRepository, BillingDomainErr
 /// Owned PostgreSQL schema for `his-billing` tables.
 pub const OWNED_SCHEMA: &str = "billing";
 
+/// Owned public-schema PostgreSQL tables for `his-billing`.
+pub const OWNED_TABLES: &[&str] = &[
+    "billing_accounts",
+    "philhealth_acr_rates",
+    "philhealth_claims",
+    "philhealth_eccsa_uploads",
+];
+
 /// Parameterized PostgreSQL statement binding fail-closed tenant RLS.
 pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
 

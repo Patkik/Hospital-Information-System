@@ -5,6 +5,15 @@ use crate::domain::{InteropDomainError, InteropEndpointRepository, TenantId};
 /// Owned PostgreSQL schema for `his-interop` tables (SMART clients, HL7 queues, FHIRcast).
 pub const OWNED_SCHEMA: &str = "interop";
 
+/// Owned public-schema PostgreSQL tables for `his-interop`.
+pub const OWNED_TABLES: &[&str] = &[
+    "philhealth_yakap_encounters",
+    "epic_connections",
+    "oauth_connections",
+    "refresh_tokens",
+    "smart_jti_replay",
+];
+
 /// Parameterized PostgreSQL statement binding fail-closed tenant RLS.
 pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
 

@@ -5,14 +5,23 @@ type user
 
 type tenant
   relations
-    define admin: [user]
-    define member: [user] or admin
-    define admitting_clerk: [user]
-    define pharmacist: [user]
     define sys_admin: [user]
+    define admin: [user]
+    define admitting_staff: [user]
+    define nurse: [user]
+    define provider: [user]
+    define pharmacist: [user]
+    define dietitian: [user]
     define maintenance_tech: [user]
-    define billing_staff: [user]
-    define medical_records: [user]
+    define billing_specialist: [user]
+    define medical_records_staff: [user]
+    define lab_imaging_tech: [user]
+
+    define clinical_staff: nurse or provider or pharmacist or dietitian or lab_imaging_tech
+    define member: [user] or sys_admin or admin or admitting_staff or clinical_staff or maintenance_tech or billing_specialist or medical_records_staff
+
+    define can_manage_flags: sys_admin
+    define can_view_audit: sys_admin
 
 type shift
   relations
@@ -21,15 +30,20 @@ type shift
     define clinician: [user with active_shift_window]
     define prescriber: [user with active_shift_window]
     define active_member: clinician or prescriber
+    define can_claim_patient: active_member and member from tenant
 
 type ward
   relations
     define tenant: [tenant]
     define charge_nurse: [user]
+    define assigned_nurse: [user]
+    define attending_provider: [user]
     define active_shift: [shift]
     define active_clinician: active_member from active_shift
     define active_prescriber: prescriber from active_shift
-    define can_view: (active_clinician or charge_nurse or admin from tenant) and member from tenant
+
+    define can_view_roster: (assigned_nurse or attending_provider or active_clinician or charge_nurse or admin from tenant) and member from tenant
+    define can_view: can_view_roster
     define can_edit: (charge_nurse or admin from tenant) and member from tenant
     define can_delete: admin from tenant
     define can_share: (charge_nurse or admin from tenant) and member from tenant
@@ -38,15 +52,27 @@ type patient_chart
   relations
     define tenant: [tenant]
     define ward: [ward]
-    define attending_physician: [user]
+    define patient_self: [user]
+    define attending_physician: [user] or attending_provider from ward
     define care_team_override: [user with active_shift_window]
     define external_share_recipient: [user]
     define ward_clinician: active_clinician from ward
     define ward_prescriber: active_prescriber from ward
-    define can_view: (attending_physician or care_team_override or external_share_recipient or ward_clinician or charge_nurse from ward or admitting_clerk from tenant or admin from tenant) and member from tenant
-    define can_edit: (attending_physician or care_team_override or ward_clinician) and member from tenant
+
+    # Capability-driven UI vectors evaluated by his-bff (nurses get access only via shift-bound ward_clinician)
+    define can_view: patient_self or ((attending_physician or care_team_override or external_share_recipient or ward_clinician or charge_nurse from ward or admitting_staff from tenant or pharmacist from tenant or dietitian from tenant or lab_imaging_tech from tenant or billing_specialist from tenant or medical_records_staff from tenant or admin from tenant) and member from tenant)
+    define can_edit: (attending_physician or care_team_override or ward_clinician or admitting_staff from tenant) and member from tenant
     define can_delete: admin from tenant
-    define can_share: (attending_physician or charge_nurse from ward or admin from tenant) and member from tenant
+    define can_share: (attending_physician or charge_nurse from ward or medical_records_staff from tenant or admin from tenant) and member from tenant
+
+    # Fine-grained clinical & operational capabilities
+    define can_chart_flowsheet: (ward_clinician or care_team_override or attending_physician) and member from tenant
+    define can_place_orders: (attending_physician or ward_prescriber) and member from tenant
+    define can_verify_meds: pharmacist from tenant and member from tenant
+    define can_view_dietary: (dietitian from tenant or ward_clinician or attending_physician) and member from tenant
+    define can_post_lab_results: lab_imaging_tech from tenant and member from tenant
+    define can_view_billing: billing_specialist from tenant and member from tenant
+    define can_print_records: patient_self or (medical_records_staff from tenant and member from tenant)
 
 type order
   relations
@@ -74,17 +100,22 @@ type mar_entry
 type inventory_item
   relations
     define tenant: [tenant]
-    define can_view_medication_expiry: pharmacist from tenant and member from tenant
-    define can_view_device_service: maintenance_tech from tenant and member from tenant
+    # Segregated ledgers: Pharmacy medication stock vs. Maintenance medical devices
+    define medication_lot_owner: pharmacist from tenant and member from tenant
+    define medical_device_owner: maintenance_tech from tenant and member from tenant
+    define can_view_medication_expiry: medication_lot_owner
+    define can_view_device_service: medical_device_owner
+    define can_edit: medication_lot_owner or medical_device_owner
 
 type philhealth_claim
   relations
     define tenant: [tenant]
     define patient_chart: [patient_chart]
-    define can_verify_ecews: admitting_clerk from tenant and member from tenant
+    define can_verify_ecews: admitting_staff from tenant and member from tenant
     define can_edit_cf4: attending_physician from patient_chart and member from tenant
-    define can_submit_eclaims: billing_staff from tenant and member from tenant
-    define can_archive_csf: medical_records from tenant and member from tenant
+    define can_submit_eclaims: billing_specialist from tenant and member from tenant
+    define can_archive_csf: medical_records_staff from tenant and member from tenant
+    define can_view: can_verify_ecews or can_edit_cf4 or can_submit_eclaims or can_archive_csf
 
 type feature_flag
   relations

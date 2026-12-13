@@ -7,6 +7,14 @@ use crate::domain::{
 /// Owned PostgreSQL schema for `his-admitting` tables.
 pub const OWNED_SCHEMA: &str = "admitting";
 
+/// Owned public-schema PostgreSQL tables for `his-admitting`.
+pub const OWNED_TABLES: &[&str] = &[
+    "patient_records",
+    "encounters",
+    "philhealth_memberships",
+    "ecews_verifications",
+];
+
 /// Parameterized PostgreSQL statement that binds fail-closed tenant RLS inside a transaction.
 pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
 

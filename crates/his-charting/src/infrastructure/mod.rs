@@ -5,6 +5,14 @@ use crate::domain::{ChartingDomainError, ShiftWindow, TenantId, WardId, WardShif
 /// Owned PostgreSQL schema for `his-charting` tables.
 pub const OWNED_SCHEMA: &str = "charting";
 
+/// Owned public-schema PostgreSQL tables for `his-charting`.
+pub const OWNED_TABLES: &[&str] = &[
+    "wards",
+    "shift_assignments",
+    "flowsheet_entries",
+    "clinical_notes",
+];
+
 /// Parameterized PostgreSQL statement binding fail-closed tenant RLS.
 pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id', $1::text, true)";
 
