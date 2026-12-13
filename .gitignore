@@ -20,3 +20,9 @@ Thumbs.db
 
 # Ephemeral agent verification state (stamp & stop-guard)
 /.agents/.state/
+
+# Tauri Desktop / Frontend build artifacts
+apps/*/node_modules/
+apps/*/dist/
+apps/*/src-tauri/target/
+apps/*/src-tauri/gen/schemas/

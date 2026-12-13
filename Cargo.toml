@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["apps/his-desktop/src-tauri"]
 members = [
     "crates/his-core",
     "crates/his-admin",

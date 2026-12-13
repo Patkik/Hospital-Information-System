@@ -1,0 +1,1162 @@
+import { useEffect, useMemo, useState } from "react";
+import { Storyboard } from "./components/Storyboard";
+import { VitalsChart } from "./components/VitalsChart";
+import {
+  FLOWSHEET_INTERVALS,
+  HOSPITAL_WARDS,
+  PHILHEALTH_STAGED_MODULES,
+  SAMPLE_PATIENTS,
+  type ChartReviewSubTab,
+  type ChartTab,
+  type FlowsheetSubTab,
+  type SamplePatient,
+} from "./data/samplePatients";
+import {
+  buildTabSubmissionPayload,
+  canCommitFlowsheetMacro,
+  closePatientTab,
+  createTabStore,
+  evaluateDoubleScan,
+  isStagedMock,
+  openPatientTab,
+  resolveShortcutAction,
+  signOutCapabilities,
+  updateTabFlowsheetComment,
+  updateTabNoteDraft,
+  updateTabStickyNotes,
+  verifyThreePlusOne,
+  type CapabilityVector,
+  type FlowsheetMacroLine,
+  type TabStore,
+} from "./domain/clinicalSafety";
+import {
+  fetchWorkstationStatus,
+  renderThermalLabelPreview,
+  verifyDoubleScanNative,
+  type WorkstationStatus,
+} from "./ipc/tauriBridge";
+
+const CHART_TABS: ChartTab[] = [
+  "Chart Review",
+  "Flowsheet",
+  "MAR",
+  "Notes",
+  "Result Review",
+  "Admit/Discharge",
+  "Orders",
+];
+
+const CHART_REVIEW_SUBTABS: ChartReviewSubTab[] = [
+  "Summary",
+  "Encounter",
+  "Note",
+  "Procedure",
+  "Labs",
+  "Diagnostic Scans",
+  "Media",
+];
+
+const FLOWSHEET_SUBTABS: FlowsheetSubTab[] = [
+  "Vitals",
+  "I&O",
+  "Assessment",
+  "Daily Cares",
+  "Drains/Tubes/Wounds",
+  "IV assessment",
+];
+
+function formatCentavosPhp(cents: number): string {
+  return `PHP ${(cents / 100).toLocaleString("en-PH", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function App() {
+  const [selectedWard, setSelectedWard] = useState<SamplePatient["wardCode"]>("M/S Ward 1");
+  const [shiftHours, setShiftHours] = useState<8 | 12>(8);
+  const [signedInShift, setSignedInShift] = useState(true);
+  const [showWardRoster, setShowWardRoster] = useState(false);
+  const [showEpicMenu, setShowEpicMenu] = useState(false);
+  const [showChartSearch, setShowChartSearch] = useState(false);
+  const [chartSearchQuery, setChartSearchQuery] = useState("");
+  const [showQrModal, setShowQrModal] = useState(false);
+
+  const [tabStore, setTabStore] = useState<TabStore>(() =>
+    openPatientTab(createTabStore(), {
+      tabId: `tab-${SAMPLE_PATIENTS[0].patientId}`,
+      patientId: SAMPLE_PATIENTS[0].patientId,
+      mrn: SAMPLE_PATIENTS[0].mrn,
+      accountNo: SAMPLE_PATIENTS[0].accountNo,
+      patientName: SAMPLE_PATIENTS[0].fullName,
+      capabilities: SAMPLE_PATIENTS[0].capabilities,
+    }),
+  );
+
+  const [activeChartTab, setActiveChartTab] = useState<ChartTab>("Chart Review");
+  const [activeReviewSubTab, setActiveReviewSubTab] = useState<ChartReviewSubTab>("Summary");
+  const [activeFlowsheetSubTab, setActiveFlowsheetSubTab] = useState<FlowsheetSubTab>("Vitals");
+  const [activeInterval, setActiveInterval] = useState<(typeof FLOWSHEET_INTERVALS)[number]>("4Hr");
+  const [nowColumnTimestamp, setNowColumnTimestamp] = useState<string | null>(null);
+
+  const [macroLines, setMacroLines] = useState<FlowsheetMacroLine[]>(
+    SAMPLE_PATIENTS[0].macroPresetLines,
+  );
+  const [scannedWristband, setScannedWristband] = useState("");
+  const [scannedMedication, setScannedMedication] = useState("");
+  const [selectedMarOrderId, setSelectedMarOrderId] = useState(
+    SAMPLE_PATIENTS[0].marOrders[0].orderId,
+  );
+  const [administeredOrderIds, setAdministeredOrderIds] = useState<Record<string, boolean>>({});
+  const [zplPreview, setZplPreview] = useState<string>("");
+  const [statusBanner, setStatusBanner] = useState<string>(
+    "Signed into active ward shift — zero-trust capabilities evaluated via his-bff.",
+  );
+
+  const [verifyTargetId, setVerifyTargetId] = useState<string>("");
+  const [verifyName, setVerifyName] = useState("");
+  const [verifySex, setVerifySex] = useState<"F" | "M">("F");
+  const [verifyDob, setVerifyDob] = useState("");
+  const [verifyMrn, setVerifyMrn] = useState("");
+  const [workstation, setWorkstation] = useState<WorkstationStatus>({
+    runtime: "browser",
+    zeroTrustCookiesOnly: true,
+    localBarcodeScannerReady: true,
+    thermalPrinterReady: true,
+  });
+
+  useEffect(() => {
+    void fetchWorkstationStatus().then(setWorkstation);
+  }, []);
+
+  const activeTab = tabStore.activeTabId ? tabStore.tabs[tabStore.activeTabId] : null;
+  const activePatient = useMemo(
+    () => SAMPLE_PATIENTS.find((p) => p.patientId === activeTab?.patientId) ?? null,
+    [activeTab?.patientId],
+  );
+
+  // Effective capabilities are fail-closed on Sign-Out (simulating OpenFGA HIGHER_CONSISTENCY)
+  const effectiveCapabilities: CapabilityVector = useMemo(() => {
+    if (!signedInShift || !activeTab) {
+      return signOutCapabilities();
+    }
+    return activeTab.capabilities;
+  }, [signedInShift, activeTab]);
+
+  useEffect(() => {
+    if (activePatient) {
+      setMacroLines(activePatient.macroPresetLines);
+      setSelectedMarOrderId(activePatient.marOrders[0]?.orderId ?? "");
+      setScannedWristband("");
+      setScannedMedication("");
+    }
+  }, [activePatient?.patientId]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = resolveShortcutAction({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+      });
+      if (!action) return;
+      if (action === "OPEN_CHART_SEARCH") {
+        e.preventDefault();
+        setShowChartSearch((prev) => !prev);
+      } else if (action === "TOGGLE_EPIC_MENU") {
+        e.preventDefault();
+        setShowEpicMenu((prev) => !prev);
+      } else if (action === "SMARTLIST_WILDCARD_JUMP" && activeTab && effectiveCapabilities.can_edit) {
+        e.preventDefault();
+        setActiveChartTab("Notes");
+        setTabStore((prev) =>
+          updateTabNoteDraft(
+            prev,
+            activeTab.tabId,
+            `${activeTab.noteDraft} [SmartList: afebrile / normotensive]`.trim(),
+          ),
+        );
+      } else if (action === "FLOWSHEET_COMMENT") {
+        e.preventDefault();
+        setActiveChartTab("Flowsheet");
+        setStatusBanner("F6 Flowsheet Comment focus activated.");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeTab, effectiveCapabilities.can_edit]);
+
+  const activeMarOrder =
+    activePatient?.marOrders.find((o) => o.orderId === selectedMarOrderId) ??
+    activePatient?.marOrders[0];
+
+  const marDoubleScan = useMemo(() => {
+    if (!activePatient || !activeMarOrder) {
+      return evaluateDoubleScan({
+        expectedMrn: "",
+        expectedMedBarcode: "",
+        scannedWristband: "",
+        scannedMedication: "",
+      });
+    }
+    return evaluateDoubleScan({
+      expectedMrn: activePatient.mrn,
+      expectedMedBarcode: activeMarOrder.expectedBarcode,
+      scannedWristband,
+      scannedMedication,
+    });
+  }, [activePatient, activeMarOrder, scannedWristband, scannedMedication]);
+
+  const handleOpenPatientFromRoster = (patient: SamplePatient) => {
+    const tabId = `tab-${patient.patientId}`;
+    setTabStore((prev) =>
+      openPatientTab(prev, {
+        tabId,
+        patientId: patient.patientId,
+        mrn: patient.mrn,
+        accountNo: patient.accountNo,
+        patientName: patient.fullName,
+        capabilities: patient.capabilities,
+      }),
+    );
+    setShowWardRoster(false);
+    setStatusBanner(`Opened isolated chart tab for ${patient.fullName} (${patient.mrn}).`);
+  };
+
+  const handleThreePlusOneOpen = () => {
+    const candidate = SAMPLE_PATIENTS.find((p) => p.patientId === verifyTargetId);
+    if (!candidate) {
+      setStatusBanner("Select a specific patient row first — auto-selection is disabled.");
+      return;
+    }
+    const check = verifyThreePlusOne(
+      {
+        fullName: candidate.fullName,
+        legalSex: candidate.legalSex,
+        dob: candidate.dob,
+        mrn: candidate.mrn,
+      },
+      {
+        fullName: verifyName,
+        legalSex: verifySex,
+        dob: verifyDob,
+        mrn: verifyMrn,
+      },
+    );
+    setStatusBanner(check.reason);
+    if (check.verified) {
+      setShowQrModal(false);
+      handleOpenPatientFromRoster(candidate);
+    }
+  };
+
+  const handleAdministerDose = async () => {
+    if (!activePatient || !activeMarOrder || !effectiveCapabilities.can_edit) return;
+    const nativeCheck = await verifyDoubleScanNative({
+      expectedMrn: activePatient.mrn,
+      expectedMedBarcode: activeMarOrder.expectedBarcode,
+      scannedWristband,
+      scannedMedication,
+    });
+    if (!nativeCheck.administerUnlocked) {
+      setStatusBanner(nativeCheck.reason);
+      return;
+    }
+    setAdministeredOrderIds((prev) => ({ ...prev, [activeMarOrder.orderId]: true }));
+    setStatusBanner(
+      `Administered ${activeMarOrder.medicationTallman} to ${activePatient.mrn} (${nativeCheck.reason}).`,
+    );
+  };
+
+  const handlePreviewZpl = async (orderSummary: string) => {
+    if (!activePatient) return;
+    const zpl = await renderThermalLabelPreview({
+      fullName: activePatient.fullName,
+      dob: activePatient.dob,
+      mrn: activePatient.mrn,
+      orderSummary,
+    });
+    setZplPreview(zpl);
+  };
+
+  const filteredSearchHits = useMemo(() => {
+    const q = chartSearchQuery.trim().toLowerCase();
+    if (!activePatient || !q) return [];
+    const items = [
+      ...activePatient.notes.map((n) => `Note (${n.date}): ${n.title} — ${n.body}`),
+      ...activePatient.labs.map((l) => `Lab (${l.date}): ${l.test} = ${l.result} [${l.flag}]`),
+      ...activePatient.marOrders.map((m) => `MAR: ${m.medicationTallman} (${m.status})`),
+      ...activePatient.allergies.map((a) => `Allergy: ${a}`),
+    ];
+    return items.filter((item) => item.toLowerCase().includes(q));
+  }, [activePatient, chartSearchQuery]);
+
+  return (
+    <div className="his-shell">
+      {/* Top Hospital Header */}
+      <header className="top-bar">
+        <div className="top-bar-left">
+          <button
+            type="button"
+            className="epic-menu-btn"
+            aria-label="Global Menu (Alt)"
+            onClick={() => setShowEpicMenu((v) => !v)}
+          >
+            HIS Menu
+          </button>
+          <div className="brand-block">
+            <span className="brand-title">St. Jude Memorial Hospital</span>
+            <span className="brand-sub">
+              Runtime: {workstation.runtime.toUpperCase()} • Zero-Trust BFF Cookie Mode
+            </span>
+          </div>
+        </div>
+
+        <div className="top-bar-controls">
+          <label className="ward-label">
+            <span>Unit</span>
+            <select
+              value={selectedWard}
+              onChange={(e) => setSelectedWard(e.target.value as SamplePatient["wardCode"])}
+            >
+              {HOSPITAL_WARDS.map((w) => (
+                <option key={w} value={w}>
+                  {w}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setShiftHours((h) => (h === 8 ? 12 : 8))}
+            title="Click to adjust active shift window (8h / 12h)"
+          >
+            Shift Timer: {shiftHours}h ({signedInShift ? "07:00–" + (shiftHours === 8 ? "15:00" : "19:00") : "SIGNED OUT"})
+          </button>
+
+          <button
+            type="button"
+            className={signedInShift ? "btn-signout" : "btn-signin"}
+            onClick={() => {
+              const next = !signedInShift;
+              setSignedInShift(next);
+              setStatusBanner(
+                next
+                  ? "Ward Sign-In recorded: OpenFGA active_shift_window granted."
+                  : "Ward Sign-Out completed: OpenFGA HIGHER_CONSISTENCY revoked chart edit/view.",
+              );
+            }}
+          >
+            {signedInShift ? "Sign Out Ward" : "Sign In Ward"}
+          </button>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setShowWardRoster((v) => !v)}
+          >
+            Ward Patient List
+          </button>
+
+          <button type="button" className="btn-primary" onClick={() => setShowQrModal(true)}>
+            QR / 3+1 Check
+          </button>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setShowChartSearch((v) => !v)}
+          >
+            Chart Search (Ctrl+Space)
+          </button>
+        </div>
+      </header>
+
+      {showEpicMenu && (
+        <div className="dropdown-panel" role="region" aria-label="Global HIS Menu">
+          <strong>Workstation Status</strong> — Passkeys (`autocomplete="username webauthn"`), OAuth
+          2.1 tokens isolated in `his-bff`, OpenFGA `schema 1.1` shift enforcement, local barcode +
+          ZPL thermal preview {workstation.thermalPrinterReady ? "ready" : "offline"}.
+        </div>
+      )}
+
+      {showChartSearch && (
+        <div className="dropdown-panel" role="search">
+          <div className="row-between">
+            <strong>Chart Search (Ctrl+Spacebar)</strong>
+            <button type="button" className="btn-link" onClick={() => setShowChartSearch(false)}>
+              Close
+            </button>
+          </div>
+          <input
+            type="search"
+            className="search-input"
+            placeholder="Search allergies, notes, labs, MAR orders..."
+            value={chartSearchQuery}
+            onChange={(e) => setChartSearchQuery(e.target.value)}
+            autoFocus
+          />
+          <ul className="search-results">
+            {filteredSearchHits.length === 0 ? (
+              <li>Type a clinical term (e.g. Penicillin, WBC, cefTRIAXone)...</li>
+            ) : (
+              filteredSearchHits.map((hit) => <li key={hit}>{hit}</li>)
+            )}
+          </ul>
+        </div>
+      )}
+
+      {/* Multi-Tab Patient Workspace Bar (Isolated Memory Per Tab) */}
+      <nav className="patient-tabs-bar" aria-label="Open Patient Charts">
+        {tabStore.tabOrder.map((tabId) => {
+          const tab = tabStore.tabs[tabId];
+          const isCurrent = tabId === tabStore.activeTabId;
+          return (
+            <div key={tabId} className={isCurrent ? "ptab ptab-active" : "ptab"}>
+              <button
+                type="button"
+                className="ptab-select"
+                onClick={() => setTabStore((s) => ({ ...s, activeTabId: tabId }))}
+              >
+                {tab.patientName} ({tab.mrn})
+              </button>
+              <button
+                type="button"
+                className="ptab-close"
+                aria-label={`Close ${tab.patientName}`}
+                onClick={() => setTabStore((s) => closePatientTab(s, tabId))}
+              >
+                ×
+              </button>
+            </div>
+          );
+        })}
+        <button type="button" className="btn-link" onClick={() => setShowWardRoster(true)}>
+          + Open Patient Chart
+        </button>
+      </nav>
+
+      {/* Capability & Clinical Status Banner */}
+      <div className="status-strip" role="status">
+        <span>{statusBanner}</span>
+        <span className="cap-pills">
+          Capabilities: view={String(effectiveCapabilities.can_view)} | edit=
+          {String(effectiveCapabilities.can_edit)} | share={String(effectiveCapabilities.can_share)}
+        </span>
+      </div>
+
+      {/* Ward Roster Drawer */}
+      {showWardRoster && (
+        <section className="panel roster-panel" aria-label="Ward Login & Patient List">
+          <div className="row-between">
+            <h3>Screen A: Ward Roster — {selectedWard}</h3>
+            <button type="button" className="btn-link" onClick={() => setShowWardRoster(false)}>
+              Close Roster
+            </button>
+          </div>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Room / Bed</th>
+                <th>Patient / MRN</th>
+                <th>Age / Sex</th>
+                <th>Diagnosis</th>
+                <th>Provider</th>
+                <th>Code Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {SAMPLE_PATIENTS.map((p) => (
+                <tr key={p.patientId}>
+                  <td>{p.roomBed}</td>
+                  <td>
+                    <strong>{p.fullName}</strong>
+                    <div className="muted">{p.mrn}</div>
+                  </td>
+                  <td>
+                    {p.ageYears}y / {p.legalSex}
+                  </td>
+                  <td>{p.admittingDiagnosis}</td>
+                  <td>{p.attendingProvider}</td>
+                  <td>{p.codeStatus}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => handleOpenPatientFromRoster(p)}
+                    >
+                      Open Chart Tab
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* 3+1 Patient Verification Modal (Never auto-selects first row) */}
+      {showQrModal && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="3+1 Verification">
+          <div className="modal-card">
+            <h3>3+1 Patient Verification &amp; QR Check</h3>
+            <p className="muted">
+              Select target chart explicitly (no auto-select) and match Full Legal Name, Legal Sex,
+              DOB, and MRN.
+            </p>
+            <div className="form-grid">
+              <label>
+                Target Roster Chart
+                <select value={verifyTargetId} onChange={(e) => setVerifyTargetId(e.target.value)}>
+                  <option value="">-- Select patient manually --</option>
+                  {SAMPLE_PATIENTS.map((p) => (
+                    <option key={p.patientId} value={p.patientId}>
+                      {p.fullName} ({p.mrn})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Full Legal Name
+                <input
+                  value={verifyName}
+                  onChange={(e) => setVerifyName(e.target.value)}
+                  placeholder="Maria Elena Santos"
+                />
+              </label>
+              <label>
+                Legal Sex
+                <select value={verifySex} onChange={(e) => setVerifySex(e.target.value as "F" | "M")}>
+                  <option value="F">F</option>
+                  <option value="M">M</option>
+                </select>
+              </label>
+              <label>
+                Date of Birth (YYYY-MM-DD)
+                <input
+                  value={verifyDob}
+                  onChange={(e) => setVerifyDob(e.target.value)}
+                  placeholder="1986-04-12"
+                />
+              </label>
+              <label>
+                MRN# / Wristband QR
+                <input
+                  value={verifyMrn}
+                  onChange={(e) => setVerifyMrn(e.target.value)}
+                  placeholder="MRN-8849201"
+                />
+              </label>
+            </div>
+            <div className="row-end">
+              <button type="button" className="btn-secondary" onClick={() => setShowQrModal(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn-primary" onClick={handleThreePlusOneOpen}>
+                Verify 3+1 &amp; Open
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Split Workspace: Left Storyboard + 7-Tab Clinical Chart */}
+      {!activePatient || !effectiveCapabilities.can_view ? (
+        <main className="denied-state">
+          <h2>Chart Access Locked (Fail-Closed OpenFGA Policy)</h2>
+          <p>
+            {!signedInShift
+              ? "You are currently signed out of the ward shift. Click 'Sign In Ward' to obtain active_shift_window chart access."
+              : "No patient chart tab is active or capability can_view is false."}
+          </p>
+          <button type="button" className="btn-primary" onClick={() => setShowWardRoster(true)}>
+            Open Ward Patient List
+          </button>
+        </main>
+      ) : (
+        <div className="workspace-grid">
+          <Storyboard patient={activePatient} onQuickQrClick={() => setShowQrModal(true)} />
+
+          <main className="chart-main">
+            {/* 7-Tab Chart Header */}
+            <nav className="chart-tabs" aria-label="Primary Chart Tabs">
+              {CHART_TABS.map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  className={activeChartTab === tab ? "ctab ctab-active" : "ctab"}
+                  onClick={() => setActiveChartTab(tab)}
+                >
+                  {tab}
+                </button>
+              ))}
+            </nav>
+
+            {activeChartTab === "Chart Review" && (
+              <section className="panel">
+                <div className="row-between">
+                  <div className="subtabs">
+                    {CHART_REVIEW_SUBTABS.map((sub) => (
+                      <button
+                        key={sub}
+                        type="button"
+                        className={activeReviewSubTab === sub ? "subtab subtab-active" : "subtab"}
+                        onClick={() => setActiveReviewSubTab(sub)}
+                      >
+                        {sub}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="btn-group">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        setStatusBanner(
+                          `Print preview stamped: ${activePatient.fullName} | DOB ${activePatient.dob} | ${activePatient.mrn} / Acct ${activePatient.accountNo}`,
+                        )
+                      }
+                    >
+                      PRINT (3-Point Stamped)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!effectiveCapabilities.can_edit}
+                      onClick={() => setStatusBanner("Document scanner trigger queued cleanly.")}
+                    >
+                      Attach File
+                    </button>
+                  </div>
+                </div>
+
+                {activeReviewSubTab === "Summary" && (
+                  <div className="summary-stack">
+                    <div className="card-box">
+                      <h3>Admitting Diagnosis &amp; Reason for Hospitalization</h3>
+                      <p>
+                        <strong>{activePatient.admittingDiagnosis}</strong>
+                      </p>
+                      <p>{activePatient.reasonForHospitalization}</p>
+                    </div>
+                    <div className="card-box">
+                      <h3>7-Day Graphic Vitals Trend</h3>
+                      <VitalsChart points={activePatient.vitals7Day} />
+                    </div>
+                    <div className="card-box">
+                      <h3>Hospital Encounters</h3>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Date</th>
+                            <th>Location</th>
+                            <th>Provider</th>
+                            <th>Type</th>
+                            <th>Summary</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activePatient.encounters.map((enc) => (
+                            <tr key={`${enc.date}-${enc.location}`}>
+                              <td>{enc.date}</td>
+                              <td>{enc.location}</td>
+                              <td>{enc.provider}</td>
+                              <td>{enc.type}</td>
+                              <td>{enc.summary}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {activeReviewSubTab === "Encounter" && (
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Dates</th>
+                        <th>Encounters</th>
+                        <th>Provider</th>
+                        <th>Clinical Summary</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activePatient.encounters.map((enc) => (
+                        <tr key={`${enc.date}-${enc.type}`}>
+                          <td>{enc.date}</td>
+                          <td>
+                            {enc.type} — {enc.location}
+                          </td>
+                          <td>{enc.provider}</td>
+                          <td>{enc.summary}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+
+                {activeReviewSubTab === "Note" && (
+                  <div className="summary-stack">
+                    {activePatient.notes.map((n) => (
+                      <article key={n.title} className="card-box">
+                        <div className="row-between">
+                          <strong>{n.title}</strong>
+                          <span className="muted">
+                            {n.date} • {n.author}
+                          </span>
+                        </div>
+                        <p>{n.body}</p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+
+                {activeReviewSubTab === "Procedure" && (
+                  <ul className="plain-list">
+                    {activePatient.procedures.map((pr) => (
+                      <li key={pr.name}>
+                        <strong>{pr.date}</strong> — {pr.name}: {pr.summary}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {activeReviewSubTab === "Labs" && (
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Test</th>
+                        <th>Result</th>
+                        <th>Flag (Icon + Text)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activePatient.labs.map((l) => (
+                        <tr key={`${l.date}-${l.test}`}>
+                          <td>{l.date}</td>
+                          <td>{l.test}</td>
+                          <td>{l.result}</td>
+                          <td>
+                            <span
+                              className={
+                                l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"
+                              }
+                            >
+                              {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+
+                {activeReviewSubTab === "Diagnostic Scans" && (
+                  <ul className="plain-list">
+                    {activePatient.scans.map((s) => (
+                      <li key={s.modality}>
+                        <strong>
+                          {s.date} ({s.modality})
+                        </strong>
+                        : {s.impression}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {activeReviewSubTab === "Media" && (
+                  <ul className="plain-list">
+                    {activePatient.media.map((m) => (
+                      <li key={m.title}>
+                        <strong>{m.date}</strong> — {m.title} [{m.kind}]
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {activeChartTab === "Flowsheet" && (
+              <section className="panel">
+                <div className="row-between">
+                  <div className="subtabs">
+                    {FLOWSHEET_SUBTABS.map((sub) => (
+                      <button
+                        key={sub}
+                        type="button"
+                        className={activeFlowsheetSubTab === sub ? "subtab subtab-active" : "subtab"}
+                        onClick={() => setActiveFlowsheetSubTab(sub)}
+                      >
+                        {sub}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!effectiveCapabilities.can_edit}
+                    onClick={() => setNowColumnTimestamp(new Date().toLocaleTimeString())}
+                  >
+                    Now (n) Column
+                  </button>
+                </div>
+
+                <div className="interval-strip" aria-label="12 Flowsheet Intervals">
+                  {FLOWSHEET_INTERVALS.map((interval) => (
+                    <button
+                      key={interval}
+                      type="button"
+                      className={activeInterval === interval ? "pill pill-active" : "pill"}
+                      onClick={() => setActiveInterval(interval)}
+                    >
+                      {interval}
+                    </button>
+                  ))}
+                  {nowColumnTimestamp && (
+                    <span className="badge badge-info">Active Now Column: {nowColumnTimestamp}</span>
+                  )}
+                </div>
+
+                <div className="card-box">
+                  <h4>
+                    Flowsheet Macro — {activeFlowsheetSubTab} ({activeInterval}) — Line-by-Line
+                    Verification Required
+                  </h4>
+                  <ul className="macro-list">
+                    {macroLines.map((line) => (
+                      <li key={line.id}>
+                        <label className="macro-item">
+                          <input
+                            type="checkbox"
+                            checked={line.verified}
+                            disabled={!effectiveCapabilities.can_edit}
+                            onChange={(e) =>
+                              setMacroLines((prev) =>
+                                prev.map((item) =>
+                                  item.id === line.id
+                                    ? { ...item, verified: e.target.checked }
+                                    : item,
+                                ),
+                              )
+                            }
+                          />
+                          <span>
+                            <strong>{line.label}:</strong> {line.value}
+                          </span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <label className="comment-field">
+                    <span>F6 Clinical Comment ({activePatient.mrn}):</span>
+                    <input
+                      value={activeTab?.flowsheetComment ?? ""}
+                      disabled={!effectiveCapabilities.can_edit}
+                      onChange={(e) => {
+                        if (!activeTab) return;
+                        const val = e.target.value;
+                        setTabStore((s) => updateTabFlowsheetComment(s, activeTab.tabId, val));
+                      }}
+                      placeholder="Enter flowsheet line comment..."
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!effectiveCapabilities.can_edit || !canCommitFlowsheetMacro(macroLines)}
+                    onClick={() =>
+                      setStatusBanner(
+                        `Committed verified Flowsheet Macro (${macroLines.length} lines) to ${activePatient.mrn}.`,
+                      )
+                    }
+                  >
+                    {canCommitFlowsheetMacro(macroLines)
+                      ? "Save Verified Macro"
+                      : "Verify All Lines to Unlock Save"}
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {activeChartTab === "MAR" && (
+              <section className="panel">
+                <h3>Bedside Double-Scan MAR (TALLman Lettering + Lock Guard)</h3>
+                <div className="mar-grid">
+                  {activePatient.marOrders.map((order) => {
+                    const isDone = administeredOrderIds[order.orderId];
+                    return (
+                      <div key={order.orderId} className="card-box">
+                        <div className="row-between">
+                          <strong>{order.medicationTallman}</strong>
+                          <span
+                            className={
+                              isDone
+                                ? "badge badge-info"
+                                : order.status === "OVERDUE"
+                                  ? "badge badge-alert"
+                                  : "badge badge-warn"
+                            }
+                          >
+                            {isDone
+                              ? "✓ ADMINISTERED"
+                              : order.status === "OVERDUE"
+                                ? "⚠ OVERDUE"
+                                : "◷ DUE"}
+                          </span>
+                        </div>
+                        <div className="muted">
+                          {order.doseAndRoute} • Scheduled {order.schedule} •{" "}
+                          {formatCentavosPhp(order.unitCostCents)}
+                        </div>
+                        <div className="btn-group">
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setSelectedMarOrderId(order.orderId)}
+                          >
+                            Select for Double-Scan ({order.expectedBarcode})
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void handlePreviewZpl(order.medicationTallman)}
+                          >
+                            Thermal Label ZPL
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {activeMarOrder && (
+                  <div className="card-box double-scan-box">
+                    <h4>Active Double-Scan Check: {activeMarOrder.medicationTallman}</h4>
+                    <div className="form-grid">
+                      <label>
+                        1. Patient Wristband MRN (Expected: {activePatient.mrn})
+                        <input
+                          value={scannedWristband}
+                          onChange={(e) => setScannedWristband(e.target.value)}
+                          placeholder={activePatient.mrn}
+                        />
+                      </label>
+                      <label>
+                        2. Medication Barcode (Expected: {activeMarOrder.expectedBarcode})
+                        <input
+                          value={scannedMedication}
+                          onChange={(e) => setScannedMedication(e.target.value)}
+                          placeholder={activeMarOrder.expectedBarcode}
+                        />
+                      </label>
+                    </div>
+                    <p className={marDoubleScan.administerUnlocked ? "ok-text" : "warn-text"}>
+                      {marDoubleScan.reason}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={!effectiveCapabilities.can_edit || !marDoubleScan.administerUnlocked}
+                      onClick={() => void handleAdministerDose()}
+                    >
+                      {marDoubleScan.administerUnlocked
+                        ? "✓ Administer Dose"
+                        : "🔒 Administer Dose Locked"}
+                    </button>
+                  </div>
+                )}
+
+                {zplPreview && (
+                  <pre className="zpl-box" aria-label="Thermal Label ZPL Preview">
+                    {zplPreview}
+                  </pre>
+                )}
+              </section>
+            )}
+
+            {activeChartTab === "Notes" && activeTab && (
+              <section className="panel">
+                <div className="row-between">
+                  <h3>Clinical Notes (Tab-Isolated Draft + F2 SmartList + Non-Legal Sticky Notes)</h3>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!effectiveCapabilities.can_edit}
+                    onClick={() =>
+                      setTabStore((s) =>
+                        updateTabNoteDraft(
+                          s,
+                          activeTab.tabId,
+                          `${activeTab.noteDraft}\n.cap_progress — Afebrile, weaning O2 as tolerated, continue IV cefTRIAXone.`.trim(),
+                        ),
+                      )
+                    }
+                  >
+                    Insert `.cap_progress` SmartPhrase
+                  </button>
+                </div>
+                <textarea
+                  rows={6}
+                  className="note-editor"
+                  disabled={!effectiveCapabilities.can_edit}
+                  value={activeTab.noteDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTabStore((s) => updateTabNoteDraft(s, activeTab.tabId, val));
+                  }}
+                  placeholder="Write clinical note scoped strictly to this patient tab..."
+                />
+                <div className="sticky-grid">
+                  <div className="sticky-yellow">
+                    <strong>Personal Sticky Note (Yellow — Non-Legal Scratchpad)</strong>
+                    <textarea
+                      rows={3}
+                      value={activeTab.stickyNotePersonal}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setTabStore((s) =>
+                          updateTabStickyNotes(s, activeTab.tabId, val, activeTab.stickyNoteSpecialty),
+                        );
+                      }}
+                    />
+                  </div>
+                  <div className="sticky-blue">
+                    <strong>Team / Specialty Sticky Note (Blue — Non-Legal Scratchpad)</strong>
+                    <textarea
+                      rows={3}
+                      value={activeTab.stickyNoteSpecialty}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setTabStore((s) =>
+                          updateTabStickyNotes(s, activeTab.tabId, activeTab.stickyNotePersonal, val),
+                        );
+                      }}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!effectiveCapabilities.can_edit}
+                  onClick={() => {
+                    const payload = buildTabSubmissionPayload(tabStore, activeTab.tabId);
+                    setStatusBanner(
+                      `Note draft staged for ${payload.mrn} (${payload.noteDraft.length} chars, isolated to tab ${activeTab.tabId}).`,
+                    );
+                  }}
+                >
+                  Save Isolated Note Draft
+                </button>
+              </section>
+            )}
+
+            {activeChartTab === "Result Review" && (
+              <section className="panel">
+                <h3>Result Review (Labs &amp; Imaging Provenance)</h3>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Study / Test</th>
+                      <th>Result</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activePatient.labs.map((l) => (
+                      <tr key={`rr-${l.date}-${l.test}`}>
+                        <td>{l.date}</td>
+                        <td>{l.test}</td>
+                        <td>{l.result}</td>
+                        <td>{l.flag}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            )}
+
+            {activeChartTab === "Admit/Discharge" && (
+              <section className="panel">
+                <div className="row-between">
+                  <h3>Admitting &amp; Philippine PhilHealth Staging (RA 10173 / eClaims Ready)</h3>
+                  <span className="badge badge-warn">
+                    ⚠ STAGED_MOCK ACTIVE — Zero External PHI Transmission
+                  </span>
+                </div>
+                <div className="card-box">
+                  <p>
+                    <strong>PhilHealth 2-9-1 PIN:</strong> {activePatient.philhealthPin} |{" "}
+                    <strong>eCEWS:</strong> {activePatient.ecewsStatus} (
+                    {activePatient.ecewsTrackingRef}) — Manual PBEF attachment suppressed.
+                  </p>
+                  <p>
+                    <strong>1st Case Rate ({activePatient.acrFirstCase.code}):</strong> Facility{" "}
+                    {formatCentavosPhp(activePatient.acrFirstCase.facilityCents)} + PF{" "}
+                    {formatCentavosPhp(activePatient.acrFirstCase.pfCents)} ={" "}
+                    {formatCentavosPhp(
+                      activePatient.acrFirstCase.facilityCents + activePatient.acrFirstCase.pfCents,
+                    )}
+                  </p>
+                </div>
+                <div className="staged-grid">
+                  {PHILHEALTH_STAGED_MODULES.map((m) => (
+                    <div key={m.key} className="card-box">
+                      <strong>{m.label}</strong>
+                      <div className="muted">{m.key}</div>
+                      <span className="badge badge-warn">
+                        {isStagedMock(m.state) ? "◷ STAGED_MOCK" : m.state}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {activeChartTab === "Orders" && (
+              <section className="panel">
+                <h3>Orders &amp; Multi-Department Routing</h3>
+                <p className="muted">
+                  Route preset orders cleanly to Pharmacy, Lab, Imaging, Dietary, or Nursing with
+                  verified capability checks.
+                </p>
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!effectiveCapabilities.can_edit}
+                    onClick={() =>
+                      void handlePreviewZpl("CBC w/ Diff [LAB] — Stat Venipuncture")
+                    }
+                  >
+                    Preview Specimen Thermal Label
+                  </button>
+                </div>
+                {zplPreview && (
+                  <pre className="zpl-box" aria-label="Specimen Thermal Label ZPL">
+                    {zplPreview}
+                  </pre>
+                )}
+              </section>
+            )}
+          </main>
+        </div>
+      )}
+
+      <footer className="his-footer">
+        Conceptual Sample HIS UI (St. Jude Memorial Hospital wireframe) aligned with Epic clinical
+        workflows (Hyperspace/Hyperdrive desktop reference, Storyboard, Chart Review, Flowsheets,
+        Double-Scan MAR).
+      </footer>
+    </div>
+  );
+}
+
+export default App;
