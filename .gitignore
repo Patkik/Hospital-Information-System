@@ -17,3 +17,6 @@
 Thumbs.db
 *.swp
 *.swo
+
+# Ephemeral agent verification state (stamp & stop-guard)
+/.agents/.state/

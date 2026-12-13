@@ -8,9 +8,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use chrono::NaiveDate;
+use his_admin::domain::RolloutState;
 use serde::Serialize;
 
-use crate::domain::{BillingAccountId, BillingDomainError, TenantId};
+use crate::domain::{
+    BillingAccountId, BillingDomainError, CaseRateBenefit, CaseRateCodeSystem, CaseRateRank,
+    FilingSlaStatus, MoneyCents, TenantId, evaluate_philhealth_60_day_sla,
+};
 
 const TENANT_HEADER: &str = "x-tenant-id";
 
@@ -66,6 +71,19 @@ impl IntoResponse for AppError {
                         "INVALID_DIAGNOSIS_POINTER",
                         "Charge line requires valid ICD-10-CM diagnosis pointers (1..=12).",
                     ),
+                    BillingDomainError::InvalidCaseRateSplit
+                    | BillingDomainError::FilingBeforeDischarge
+                    | BillingDomainError::InvalidEccsaCode
+                    | BillingDomainError::ForbiddenNaDrugText => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "INVALID_PHILHEALTH_CLAIM",
+                        "PhilHealth Case Rate or CF4 payload failed validation.",
+                    ),
+                    BillingDomainError::ExternalPhilHealthNotWired => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "PHILHEALTH_TRANSPORT_UNAVAILABLE",
+                        "External PhilHealth PILOT/LIVE gateway is not enabled.",
+                    ),
                     BillingDomainError::PersistenceUnavailable => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "PERSISTENCE_UNAVAILABLE",
@@ -103,11 +121,23 @@ struct BillingAccountPreview {
     account_id: BillingAccountId,
 }
 
+#[derive(Debug, Serialize)]
+struct PhilHealthCaseRatesPreview {
+    account_id: BillingAccountId,
+    rollout_state: RolloutState,
+    case_rate: CaseRateBenefit,
+    filing_sla: FilingSlaStatus,
+}
+
 /// Builds the nested Axum 0.8 router for `his-billing` (`/api/v1/billing/...`).
 pub fn router() -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/accounts/{id}", get(get_account_review))
+        .route(
+            "/accounts/{id}/philhealth/case-rates-preview",
+            get(get_case_rates_preview),
+        )
 }
 
 async fn health() -> Json<ModuleHealth> {
@@ -134,6 +164,42 @@ async fn get_account_review(
         module: "his-billing",
         tenant_id,
         account_id,
+    }))
+}
+
+async fn get_case_rates_preview(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<PhilHealthCaseRatesPreview>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for PhilHealth case-rates preview")?;
+    let account_id =
+        BillingAccountId::parse(&id).context("failed to parse billing account path parameter")?;
+
+    let case_rate = CaseRateBenefit::new(
+        CaseRateCodeSystem::Icd10AnnexA,
+        "J15.9",
+        CaseRateRank::First,
+        MoneyCents::non_negative(1_950_000).context("invalid total benefit")?,
+        MoneyCents::non_negative(1_365_000).context("invalid facility fee")?,
+        MoneyCents::non_negative(585_000).context("invalid professional fee")?,
+    )
+    .context("failed to construct sample All Case Rates split")?;
+
+    let discharge = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap_or(NaiveDate::MIN);
+    let filing = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap_or(NaiveDate::MIN);
+    let filing_sla =
+        evaluate_philhealth_60_day_sla(discharge, filing).context("failed SLA calculation")?;
+
+    Ok(Json(PhilHealthCaseRatesPreview {
+        account_id,
+        rollout_state: RolloutState::StagedMock,
+        case_rate,
+        filing_sla,
     }))
 }
 
@@ -164,6 +230,21 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/accounts/44444444-4444-4444-8444-444444444444")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn case_rates_and_cf4_preview_route_returns_staged_mock() {
+        let response = router()
+            .oneshot(
+                Request::builder()
+                    .uri("/accounts/44444444-4444-4444-8444-444444444444/philhealth/case-rates-preview")
                     .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
                     .body(Body::empty())
                     .expect("request"),

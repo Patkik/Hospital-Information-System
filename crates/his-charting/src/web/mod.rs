@@ -6,11 +6,13 @@ use axum::{
     extract::Path,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::domain::{ChartingDomainError, TenantId, WardId};
+use crate::domain::{
+    ChartingDomainError, FlowsheetMacroSubmission, ShiftTransitionIntent, TenantId, WardId,
+};
 
 const TENANT_HEADER: &str = "x-tenant-id";
 
@@ -53,7 +55,18 @@ impl IntoResponse for AppError {
                     ChartingDomainError::ShiftInactive => (
                         StatusCode::FORBIDDEN,
                         "SHIFT_INACTIVE",
-                        "Active 8-hour ward shift assignment is required.",
+                        "Active ward shift assignment is required.",
+                    ),
+                    ChartingDomainError::MacroLineVerificationRequired => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "MACRO_LINE_VERIFICATION_REQUIRED",
+                        "Every Flowsheet Macro line must be verified by the clinician before save.",
+                    ),
+                    ChartingDomainError::IncompleteCf4Summary
+                    | ChartingDomainError::Cf4BloodPressureRequired => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "INVALID_CF4_SUMMARY",
+                        "CF4 clinical summary failed validation checks.",
                     ),
                     ChartingDomainError::PersistenceUnavailable => (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -92,11 +105,31 @@ struct WardRosterPreview {
     ward_id: WardId,
 }
 
+#[derive(Debug, Serialize)]
+struct ShiftSignOutResponse {
+    ward_id: WardId,
+    intent: ShiftTransitionIntent,
+    consistency: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+struct MacroSaveRequest {
+    submission: FlowsheetMacroSubmission,
+}
+
+#[derive(Debug, Serialize)]
+struct MacroSaveResponse {
+    chart_id: String,
+    verified_lines: usize,
+}
+
 /// Builds the nested Axum 0.8 router for `his-charting` (`/api/v1/charting/...`).
 pub fn router() -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/wards/{id}", get(get_ward_roster))
+        .route("/wards/{id}/shifts/sign-out", post(sign_out_shift))
+        .route("/charts/{id}/flowsheets/macros", post(save_flowsheet_macro))
 }
 
 async fn health() -> Json<ModuleHealth> {
@@ -125,11 +158,54 @@ async fn get_ward_roster(
     }))
 }
 
+async fn sign_out_shift(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ShiftSignOutResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for shift sign-out")?;
+    let ward_id = WardId::parse(&id).context("failed to validate ward path parameter")?;
+
+    Ok(Json(ShiftSignOutResponse {
+        ward_id,
+        intent: ShiftTransitionIntent::SignOut {
+            require_higher_consistency: true,
+        },
+        consistency: "HIGHER_CONSISTENCY",
+    }))
+}
+
+async fn save_flowsheet_macro(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<MacroSaveRequest>,
+) -> Result<Json<MacroSaveResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for flowsheet macro")?;
+    payload
+        .submission
+        .validate()
+        .context("flowsheet macro line-by-line verification failed")?;
+
+    Ok(Json(MacroSaveResponse {
+        chart_id: id,
+        verified_lines: payload.submission.lines.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
-    use http::Request;
+    use http::{Method, Request, header};
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -159,5 +235,40 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn macro_route_rejects_unverified_line_and_accepts_verified() {
+        let unverified = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/charts/mrn-1001/flowsheets/macros")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"submission":{"interval":"Hr4","lines":[{"field":"Pain","value":"0/10","clinician_verified":false}]}}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unverified.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let verified = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/charts/mrn-1001/flowsheets/macros")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"submission":{"interval":"Hr4","lines":[{"field":"Pain","value":"0/10","clinician_verified":true}]}}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(verified.status(), StatusCode::OK);
     }
 }

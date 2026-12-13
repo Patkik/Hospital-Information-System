@@ -278,3 +278,193 @@ tests:
           can_view: true
           can_delete: true
           can_share: true
+
+  - name: extended_12h_shift_grants_access_until_12h_boundary
+    description: "Click-to-adjust 12-hour shift (43200s) grants chart access at 11.5h and denies fail-closed at exact 12h boundary."
+    tuples:
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 43200s
+    check:
+      - user: user:nurse_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T18:30:00Z"
+        assertions:
+          can_view: true
+          can_edit: true
+      - user: user:nurse_a
+        object: patient_chart:mrn-1001
+        context:
+          current_time: "2026-06-01T19:00:00Z"
+        assertions:
+          can_view: false
+          can_edit: false
+
+  - name: segregated_inventory_alerts_isolated
+    description: "Pharmacy medication expiry alerts and maintenance device service alerts remain strictly isolated."
+    tuples:
+      - user: user:maint_a
+        relation: member
+        object: tenant:hosp-a
+      - user: user:maint_a
+        relation: maintenance_tech
+        object: tenant:hosp-a
+      - user: tenant:hosp-a
+        relation: tenant
+        object: inventory_item:inv-001
+    check:
+      - user: user:pharm_a
+        object: inventory_item:inv-001
+        assertions:
+          can_view_medication_expiry: true
+          can_view_device_service: false
+      - user: user:maint_a
+        object: inventory_item:inv-001
+        assertions:
+          can_view_medication_expiry: false
+          can_view_device_service: true
+      - user: user:nurse_a
+        object: inventory_item:inv-001
+        assertions:
+          can_view_medication_expiry: false
+          can_view_device_service: false
+
+  - name: philhealth_separation_of_duties
+    description: "PhilHealth eCEWS, CF4, eClaims, and CSF archival duties are strictly separated across roles."
+    tuples:
+      - user: user:clerk_a
+        relation: member
+        object: tenant:hosp-a
+      - user: user:clerk_a
+        relation: admitting_clerk
+        object: tenant:hosp-a
+      - user: user:bill_a
+        relation: member
+        object: tenant:hosp-a
+      - user: user:bill_a
+        relation: billing_staff
+        object: tenant:hosp-a
+      - user: user:medrec_a
+        relation: member
+        object: tenant:hosp-a
+      - user: user:medrec_a
+        relation: medical_records
+        object: tenant:hosp-a
+      - user: user:dr_smith
+        relation: attending_physician
+        object: patient_chart:mrn-1001
+      - user: tenant:hosp-a
+        relation: tenant
+        object: philhealth_claim:clm-001
+      - user: patient_chart:mrn-1001
+        relation: patient_chart
+        object: philhealth_claim:clm-001
+    check:
+      - user: user:clerk_a
+        object: philhealth_claim:clm-001
+        assertions:
+          can_verify_ecews: true
+          can_edit_cf4: false
+          can_submit_eclaims: false
+          can_archive_csf: false
+      - user: user:dr_smith
+        object: philhealth_claim:clm-001
+        assertions:
+          can_edit_cf4: true
+          can_verify_ecews: false
+          can_submit_eclaims: false
+      - user: user:bill_a
+        object: philhealth_claim:clm-001
+        assertions:
+          can_submit_eclaims: true
+          can_verify_ecews: false
+          can_archive_csf: false
+      - user: user:medrec_a
+        object: philhealth_claim:clm-001
+        assertions:
+          can_archive_csf: true
+          can_submit_eclaims: false
+          can_edit_cf4: false
+
+  - name: feature_flag_toggle_restricted_to_sys_admin
+    description: "Only tenant sys_admin can toggle feature flags; regular admin and clinicians cannot."
+    tuples:
+      - user: user:sysadm_a
+        relation: member
+        object: tenant:hosp-a
+      - user: user:sysadm_a
+        relation: sys_admin
+        object: tenant:hosp-a
+      - user: tenant:hosp-a
+        relation: tenant
+        object: feature_flag:philhealth-ecews
+    check:
+      - user: user:sysadm_a
+        object: feature_flag:philhealth-ecews
+        assertions:
+          can_toggle: true
+          can_view: true
+      - user: user:admin_a
+        object: feature_flag:philhealth-ecews
+        assertions:
+          can_toggle: false
+          can_view: true
+      - user: user:nurse_a
+        object: feature_flag:philhealth-ecews
+        assertions:
+          can_toggle: false
+          can_view: true
+
+  - name: mar_administer_requires_double_scan
+    description: "Active shift clinician without wristband+med double_scan_verified_by tuple is denied can_administer."
+    tuples:
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+    check:
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_view: true
+          can_administer: false
+
+  - name: mar_administer_allowed_after_double_scan
+    description: "Active shift clinician with double_scan_verified_by tuple is allowed can_administer during shift and denied at 8h expiry."
+    tuples:
+      - user: user:nurse_a
+        relation: clinician
+        object: shift:icu-day-1
+        condition:
+          name: active_shift_window
+          context:
+            shift_start: "2026-06-01T07:00:00Z"
+            shift_duration: 28800s
+      - user: user:nurse_a
+        relation: double_scan_verified_by
+        object: mar_entry:mar-1001
+    check:
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T11:00:00Z"
+        assertions:
+          can_administer: true
+      - user: user:nurse_a
+        object: mar_entry:mar-1001
+        context:
+          current_time: "2026-06-01T15:00:00Z"
+        assertions:
+          can_administer: false

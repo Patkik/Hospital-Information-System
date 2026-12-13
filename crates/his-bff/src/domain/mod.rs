@@ -1,6 +1,8 @@
-//! Framework-agnostic BFF session, OpenFGA ReBAC, and capability-vector domain models.
+//! Framework-agnostic BFF session, PKCE S256, WebAuthn Passkey, and OpenFGA ReBAC domain models.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -61,25 +63,141 @@ pub struct SessionCookiePolicy {
 }
 
 impl SessionCookiePolicy {
-    /// Hardened default policy: encrypted `__Host-his_session`, `HttpOnly`, `Secure`, `SameSite=Lax`.
+    /// Hardened default policy: encrypted `__Host-his_sid`, `HttpOnly`, `Secure`, `SameSite=Strict`.
     #[must_use]
     pub const fn hardened() -> Self {
         Self {
-            cookie_name: "__Host-his_session",
+            cookie_name: "__Host-his_sid",
             http_only: true,
             secure: true,
-            same_site: "Lax",
+            same_site: "Strict",
             exposes_raw_oauth_tokens: false,
         }
     }
 
     /// Verifies that the policy never weakens zero-trust browser isolation.
     pub fn validate(&self) -> Result<(), BffDomainError> {
-        if !self.http_only || !self.secure || self.exposes_raw_oauth_tokens {
+        if !self.http_only
+            || !self.secure
+            || self.same_site != "Strict"
+            || !self.cookie_name.starts_with("__Host-")
+            || self.exposes_raw_oauth_tokens
+        {
             return Err(BffDomainError::InsecureSessionPolicy);
         }
         Ok(())
     }
+
+    /// Formats a hardened `Set-Cookie` header value carrying only an opaque BFF session ID.
+    pub fn build_set_cookie_header(
+        &self,
+        opaque_session_id: &str,
+    ) -> Result<String, BffDomainError> {
+        self.validate()?;
+        let sid = opaque_session_id.trim();
+        if sid.is_empty()
+            || sid.contains(';')
+            || sid.contains('\r')
+            || sid.contains('\n')
+            || sid.contains(' ')
+            || sid.contains("access_token")
+            || sid.contains("refresh_token")
+        {
+            return Err(BffDomainError::InvalidSessionToken);
+        }
+        Ok(format!(
+            "{}={sid}; HttpOnly; Secure; SameSite={}; Path=/",
+            self.cookie_name, self.same_site
+        ))
+    }
+}
+
+/// RFC 7636 / OAuth 2.1 PKCE `S256` verifier-to-challenge validator.
+#[derive(Debug, Clone, Copy)]
+pub struct PkceS256;
+
+impl PkceS256 {
+    /// Verifies `BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == expected_challenge`.
+    pub fn verify(code_verifier: &str, expected_challenge: &str) -> Result<(), BffDomainError> {
+        let len = code_verifier.len();
+        if !(43..=128).contains(&len) || !code_verifier.is_ascii() {
+            return Err(BffDomainError::PkceVerificationFailed);
+        }
+        let digest = Sha256::digest(code_verifier.as_bytes());
+        let computed = URL_SAFE_NO_PAD.encode(digest);
+        if computed != expected_challenge.trim() {
+            return Err(BffDomainError::PkceVerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+/// Phishing-resistant origin-bound WebAuthn Passkey login challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAuthChallenge {
+    pub rp_id: String,
+    pub origin: String,
+    pub challenge_b64url: String,
+    pub autocomplete_attr: &'static str,
+}
+
+impl PasskeyAuthChallenge {
+    /// Constructs a WebAuthn passkey challenge enforcing `autocomplete="username webauthn"`.
+    #[must_use]
+    pub fn new(
+        rp_id: impl Into<String>,
+        origin: impl Into<String>,
+        challenge_b64url: impl Into<String>,
+    ) -> Self {
+        Self {
+            rp_id: rp_id.into(),
+            origin: origin.into(),
+            challenge_b64url: challenge_b64url.into(),
+            autocomplete_attr: "username webauthn",
+        }
+    }
+
+    /// Fails closed if the client's asserted origin does not match the expected RP origin.
+    pub fn validate_origin(&self, asserted_origin: &str) -> Result<(), BffDomainError> {
+        if asserted_origin.trim() != self.origin {
+            return Err(BffDomainError::PasskeyOriginMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// OpenFGA Check consistency preference (`HIGHER_CONSISTENCY` required after ward Sign-Out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthzCheckConsistency {
+    MinimizeLatency,
+    HigherConsistency,
+}
+
+impl AuthzCheckConsistency {
+    /// Returns the OpenFGA wire enum value.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::MinimizeLatency => "MINIMIZE_LATENCY",
+            Self::HigherConsistency => "HIGHER_CONSISTENCY",
+        }
+    }
+}
+
+/// Ephemeral OpenFGA contextual tuple supplied at check time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextualTuple {
+    pub user: String,
+    pub relation: String,
+    pub object: String,
+}
+
+/// Options governing OpenFGA ReBAC evaluation in `his-bff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthzCheckOptions {
+    pub consistency: AuthzCheckConsistency,
+    pub contextual_tuples: Vec<ContextualTuple>,
+    pub current_time_rfc3339: Option<String>,
 }
 
 /// Resource target evaluated against OpenFGA schema 1.1 (`<resource_type>:<id>`).
@@ -90,9 +208,18 @@ pub struct AuthzObject {
 }
 
 impl AuthzObject {
-    /// Validates OpenFGA object syntax against known clinical types.
+    /// Validates OpenFGA object syntax against known clinical and operational types.
     pub fn parse(resource_type: &str, resource_id: &str) -> Result<Self, BffDomainError> {
-        const ALLOWED_TYPES: &[&str] = &["patient_chart", "order", "mar_entry", "ward", "shift"];
+        const ALLOWED_TYPES: &[&str] = &[
+            "patient_chart",
+            "order",
+            "mar_entry",
+            "ward",
+            "shift",
+            "inventory_item",
+            "philhealth_claim",
+            "feature_flag",
+        ];
         if !ALLOWED_TYPES.contains(&resource_type) {
             return Err(BffDomainError::UnsupportedAuthzResourceType);
         }
@@ -136,6 +263,14 @@ pub enum BffDomainError {
     InvalidTenantContext,
     #[error("unauthenticated session; valid encrypted BFF cookie required")]
     Unauthenticated,
+    #[error("missing required X-Requested-With header on state-changing request")]
+    MissingCsrfHeader,
+    #[error("PKCE S256 verification failed")]
+    PkceVerificationFailed,
+    #[error("WebAuthn passkey origin mismatch")]
+    PasskeyOriginMismatch,
+    #[error("invalid or unsafe session token")]
+    InvalidSessionToken,
     #[error("unsupported OpenFGA resource type")]
     UnsupportedAuthzResourceType,
     #[error("invalid resource identifier")]
@@ -169,6 +304,63 @@ mod tests {
         assert_eq!(
             broken.validate(),
             Err(BffDomainError::InsecureSessionPolicy)
+        );
+    }
+
+    #[test]
+    fn hardened_cookie_policy_requires_samesite_strict_and_host_prefix() {
+        let policy = SessionCookiePolicy::hardened();
+        assert_eq!(policy.same_site, "Strict");
+        assert_eq!(policy.cookie_name, "__Host-his_sid");
+
+        let lax = SessionCookiePolicy {
+            same_site: "Lax",
+            ..policy.clone()
+        };
+        assert_eq!(lax.validate(), Err(BffDomainError::InsecureSessionPolicy));
+
+        let unprefixed = SessionCookiePolicy {
+            cookie_name: "his_sid",
+            ..policy
+        };
+        assert_eq!(
+            unprefixed.validate(),
+            Err(BffDomainError::InsecureSessionPolicy)
+        );
+    }
+
+    #[test]
+    fn pkce_s256_and_set_cookie_enforce_zero_trust_invariants() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(PkceS256::verify(verifier, challenge), Ok(()));
+        assert_eq!(
+            PkceS256::verify(
+                "wrong_verifier_with_valid_length_12345678901234567",
+                challenge
+            ),
+            Err(BffDomainError::PkceVerificationFailed)
+        );
+
+        let policy = SessionCookiePolicy::hardened();
+        let cookie = policy
+            .build_set_cookie_header("opaque-sid-9941")
+            .expect("valid cookie");
+        assert!(cookie.starts_with("__Host-his_sid=opaque-sid-9941;"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("Secure"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert_eq!(
+            policy.build_set_cookie_header("access_token=leak"),
+            Err(BffDomainError::InvalidSessionToken)
+        );
+
+        let passkey = PasskeyAuthChallenge::new("his.local", "https://his.local", "abc");
+        assert_eq!(passkey.autocomplete_attr, "username webauthn");
+        assert_eq!(passkey.validate_origin("https://his.local"), Ok(()));
+        assert_eq!(
+            passkey.validate_origin("https://evil.example"),
+            Err(BffDomainError::PasskeyOriginMismatch)
         );
     }
 }

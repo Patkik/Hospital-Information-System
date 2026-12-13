@@ -50,6 +50,11 @@ impl IntoResponse for AppError {
                         "INVALID_ITEM_ID",
                         "Inventory item ID must be a valid non-nil UUID.",
                     ),
+                    InventoryDomainError::InvalidRoomScan => (
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_ROOM_SCAN",
+                        "Room ID and at least one QR/chip asset tag are required.",
+                    ),
                     InventoryDomainError::PartitionViolation => (
                         StatusCode::CONFLICT,
                         "PARTITION_VIOLATION",

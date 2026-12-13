@@ -7,17 +7,17 @@ description: Use when creating a new HIS clinical module or extending an existin
 
 Enforces strict Evolutionary Modular Monolith boundaries, fail-closed PostgreSQL RLS, Axum 0.8 routing, two-tier error handling, and real verification for every clinical module change.
 
-**Core Rule:** Execute Phases 0 through 4 strictly in order. Never write code before completing Phase 0, and stop immediately on any Class A blocker.
+**Core Rule:** Execute Phases 0 through 4 strictly in order. Never write code before completing Phase 0, and stop immediately on any Class A blocker. Also load `rust-axum-rls` alongside this skill; use `his_core::infrastructure::tenant_tx::TenantTx` for all PostgreSQL transactions.
 
 ---
 
 ## Phase 0 — Scoping Gate (Mandatory Before Any Code)
 
-Produce a concise scoping record containing all five items before editing files:
+Produce a concise scoping record containing all six items before editing files:
 1. **Bounded Context:** Exact crate under `crates/` and single clinical responsibility.
-2. **Owned PostgreSQL Tables:** Schema name (module-owned only) and tables owned exclusively by this crate.
+2. **Owned PostgreSQL Tables:** Public-schema tables (`tenant_id UUID NOT NULL REFERENCES tenants(id)`) owned exclusively by this crate.
 3. **Cross-Module Interfaces:** Public Rust traits/DTOs or in-process domain events consumed or emitted (ZERO direct cross-module SQL joins or foreign-schema reads).
-4. **Clinical Hardware & UI Touchpoints:** Explicitly note required clinical ergonomics:
+4. **Clinical Hardware & UI Touchpoints:** Explicitly note required clinical ergonomics anchored to the design handoff screens (`Screen A: Ward Login & Shift List`, `Screen B: Persistent Left Storyboard`, `Screen C: 7-Tab Chart Header`, `Screen D1–D5: Chart Review`, `Screen E: Flowsheet Grid`):
    - QR / barcode wristband and unit-dose scanners
    - Tablet clinical rounding layouts (Fitts's Law touch targets >= 44x44px)
    - Thermal label printer payload formats (ZPL / structured label DTOs)
@@ -25,6 +25,7 @@ Produce a concise scoping record containing all five items before editing files:
 5. **Class A Blocker Check — STOP IMMEDIATELY IF:**
    - Any requirement asks to bypass `tenant_id` Row-Level Security, query via a superuser/BYPASSRLS role, or perform a direct SQL join into another module's private tables.
    - Any protected clinical route lacks an OpenFGA ReBAC model (invoke `authz-modeler` first).
+6. **Spec Trace:** Cite the relevant `docs/` stage/feature rows and the owning crate from the `AGENTS.md` module ownership matrix.
 
 ---
 
@@ -74,6 +75,7 @@ Produce a concise scoping record containing all five items before editing files:
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   node .agents/hooks/sandbox-verify.mjs
    ```
 
 ---
@@ -85,4 +87,5 @@ Produce a concise scoping record containing all five items before editing files:
 | "Just join `admitting.patients` from `his-billing` for speed." | Forbidden. Call `his-admitting`'s public interface or subscribe to domain events. |
 | "Skip `FORCE ROW LEVEL SECURITY` in local dev." | Forbidden. Dev uses non-superuser `his_app` (`NOBYPASSRLS`) with fail-closed RLS. |
 | "Use `/:id` from an older Axum snippet." | Panics in Axum 0.8. Always use `/{id}`. |
+| "Return `anyhow::Error` from a domain crate." | Forbidden. Domain crates use `thiserror` enums; `anyhow::Context` belongs at the `web/` / binary boundary. |
 | "Return `err.to_string()` directly in HTTP 500." | Leaks internals/PHI. Map domain errors cleanly via `AppError` JSON envelopes. |

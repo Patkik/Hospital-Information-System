@@ -9,6 +9,10 @@ type tenant
     define member: [user] or admin
     define admitting_clerk: [user]
     define pharmacist: [user]
+    define sys_admin: [user]
+    define maintenance_tech: [user]
+    define billing_staff: [user]
+    define medical_records: [user]
 
 type shift
   relations
@@ -60,10 +64,33 @@ type mar_entry
     define patient_chart: [patient_chart]
     define order: [order]
     define administering_nurse: [user]
+    define double_scan_verified_by: [user]
     define can_view: (administering_nurse or can_view from patient_chart or pharmacist from tenant) and member from tenant
     define can_edit: (administering_nurse or ward_clinician from patient_chart) and member from tenant
+    define can_administer: ward_clinician from patient_chart and double_scan_verified_by and member from tenant
     define can_delete: admin from tenant
     define can_share: (can_share from patient_chart) and member from tenant
+
+type inventory_item
+  relations
+    define tenant: [tenant]
+    define can_view_medication_expiry: pharmacist from tenant and member from tenant
+    define can_view_device_service: maintenance_tech from tenant and member from tenant
+
+type philhealth_claim
+  relations
+    define tenant: [tenant]
+    define patient_chart: [patient_chart]
+    define can_verify_ecews: admitting_clerk from tenant and member from tenant
+    define can_edit_cf4: attending_physician from patient_chart and member from tenant
+    define can_submit_eclaims: billing_staff from tenant and member from tenant
+    define can_archive_csf: medical_records from tenant and member from tenant
+
+type feature_flag
+  relations
+    define tenant: [tenant]
+    define can_toggle: sys_admin from tenant and member from tenant
+    define can_view: member from tenant
 
 condition active_shift_window(current_time: timestamp, shift_start: timestamp, shift_duration: duration) {
   current_time >= shift_start && current_time < shift_start + shift_duration

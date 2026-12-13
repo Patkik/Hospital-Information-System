@@ -1,24 +1,28 @@
-//! Axum 0.8 Modular Monolith router and BFF capability-vector endpoints.
+//! Axum 0.8 Modular Monolith router, CSRF header guard, Passkey/PKCE auth, and capability endpoints.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
+use uuid::Uuid;
 
 use crate::domain::{
-    AuthzClient, AuthzObject, BffDomainError, CapabilityEnvelope, CapabilityVector, TenantId,
+    AuthzClient, AuthzObject, BffDomainError, CapabilityEnvelope, CapabilityVector,
+    PasskeyAuthChallenge, PkceS256, SessionCookiePolicy, TenantId,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
 const SUBJECT_HEADER: &str = "x-his-subject";
+const CSRF_HEADER: &str = "x-requested-with";
 
 /// Shared application state for the `his-bff` Axum 0.8 router.
 #[derive(Clone)]
@@ -61,6 +65,26 @@ impl IntoResponse for AppError {
                         StatusCode::UNAUTHORIZED,
                         "UNAUTHENTICATED",
                         "Authenticated BFF session is required.",
+                    ),
+                    BffDomainError::MissingCsrfHeader => (
+                        StatusCode::FORBIDDEN,
+                        "CSRF_HEADER_REQUIRED",
+                        "State-changing requests require a non-empty X-Requested-With header.",
+                    ),
+                    BffDomainError::PkceVerificationFailed => (
+                        StatusCode::BAD_REQUEST,
+                        "PKCE_VERIFICATION_FAILED",
+                        "OAuth 2.1 PKCE S256 challenge verification failed.",
+                    ),
+                    BffDomainError::PasskeyOriginMismatch => (
+                        StatusCode::FORBIDDEN,
+                        "PASSKEY_ORIGIN_MISMATCH",
+                        "WebAuthn origin validation failed.",
+                    ),
+                    BffDomainError::InvalidSessionToken => (
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_SESSION_TOKEN",
+                        "Session token format failed zero-trust checks.",
                     ),
                     BffDomainError::UnsupportedAuthzResourceType => (
                         StatusCode::BAD_REQUEST,
@@ -114,21 +138,66 @@ struct CapabilitySubjectView {
     tenant_id: TenantId,
 }
 
-/// Composes the single deployable Modular Monolith Axum 0.8 router mounting all 6 domain modules.
+#[derive(Debug, Deserialize)]
+struct PasskeyChallengeRequest {
+    origin: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyPkceRequest {
+    code_verifier: String,
+    expected_challenge: String,
+}
+
+#[derive(Debug, Serialize)]
+struct BffSessionEstablished {
+    authenticated: bool,
+    cookie_policy: &'static str,
+    raw_oauth_tokens_exposed: bool,
+}
+
+async fn require_x_requested_with(req: Request, next: Next) -> Result<Response, AppError> {
+    let mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if mutating {
+        let valid = req
+            .headers()
+            .get(CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !valid {
+            return Err(anyhow::Error::new(BffDomainError::MissingCsrfHeader)
+                .context("CSRF X-Requested-With check failed")
+                .into());
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+/// Composes the single deployable Modular Monolith Axum 0.8 router mounting all 7 domain modules.
 pub fn build_router(state: BffState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/auth/passkey/challenge", post(passkey_challenge))
+        .route(
+            "/api/v1/auth/session/verify-pkce",
+            post(verify_pkce_session),
+        )
         .route(
             "/api/v1/capabilities/{resource_type}/{id}",
             get(get_capabilities),
         )
         .with_state(state)
+        .nest("/api/v1/admin", his_admin::web::router())
         .nest("/api/v1/admitting", his_admitting::web::router())
         .nest("/api/v1/charting", his_charting::web::router())
         .nest("/api/v1/orders-mar", his_orders_mar::web::router())
         .nest("/api/v1/inventory", his_inventory::web::router())
         .nest("/api/v1/billing", his_billing::web::router())
         .nest("/api/v1/interop", his_interop::web::router())
+        .layer(middleware::from_fn(require_x_requested_with))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -141,6 +210,43 @@ async fn health() -> Json<CapabilityEnvelope<ServiceHealth>> {
         },
         capabilities: CapabilityVector::deny_all(),
     })
+}
+
+async fn passkey_challenge(
+    Json(req): Json<PasskeyChallengeRequest>,
+) -> Result<Json<PasskeyAuthChallenge>, AppError> {
+    let challenge = PasskeyAuthChallenge::new(
+        "his.local",
+        "https://his.local",
+        Uuid::new_v4().simple().to_string(),
+    );
+    challenge
+        .validate_origin(&req.origin)
+        .context("passkey challenge origin check failed")?;
+    Ok(Json(challenge))
+}
+
+async fn verify_pkce_session(Json(req): Json<VerifyPkceRequest>) -> Result<Response, AppError> {
+    PkceS256::verify(&req.code_verifier, &req.expected_challenge)
+        .context("OAuth 2.1 PKCE S256 verification failed")?;
+
+    let opaque_sid = format!("sid-{}", Uuid::new_v4().simple());
+    let cookie_header = SessionCookiePolicy::hardened()
+        .build_set_cookie_header(&opaque_sid)
+        .context("failed to build hardened __Host-his_sid cookie")?;
+
+    let mut response = Json(BffSessionEstablished {
+        authenticated: true,
+        cookie_policy: "HttpOnly; Secure; SameSite=Strict; Path=/",
+        raw_oauth_tokens_exposed: false,
+    })
+    .into_response();
+    let header_value =
+        HeaderValue::from_str(&cookie_header).context("invalid Set-Cookie header encoding")?;
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, header_value);
+    Ok(response)
 }
 
 async fn get_capabilities(
@@ -196,9 +302,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monolith_mounts_all_six_domain_modules() {
+    async fn monolith_mounts_all_domain_modules() {
         let paths = [
             "/health",
+            "/api/v1/admin/health",
             "/api/v1/admitting/health",
             "/api/v1/charting/health",
             "/api/v1/orders-mar/health",
@@ -206,6 +313,7 @@ mod tests {
             "/api/v1/billing/health",
             "/api/v1/interop/health",
             "/api/v1/interop/.well-known/smart-configuration",
+            "/api/v1/interop/metadata",
         ];
 
         for path in paths {
@@ -252,5 +360,61 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(authed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn mutating_post_requires_x_requested_with_and_pkce_emits_strict_cookie() {
+        let missing_csrf = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/passkey/challenge")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"origin":"https://his.local"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let bad_pkce = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/session/verify-pkce")
+                    .header(CSRF_HEADER, "his-ui")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"code_verifier":"short","expected_challenge":"abc"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(bad_pkce.status(), StatusCode::BAD_REQUEST);
+
+        let ok_pkce = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/session/verify-pkce")
+                    .header(CSRF_HEADER, "his-ui")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk","expected_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok_pkce.status(), StatusCode::OK);
+        let set_cookie = ok_pkce
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header");
+        assert!(set_cookie.starts_with("__Host-his_sid="));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(!set_cookie.contains("access_token"));
     }
 }

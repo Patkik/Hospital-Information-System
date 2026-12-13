@@ -1,0 +1,125 @@
+name: HIS OpenFGA ReBAC Policy Tests (All 11 Roles & PhilHealth Separation)
+model_file: ./authz-model.fga
+
+tests:
+  - name: Nurse shift-bound patient claiming (Sign In / Sign Out)
+    tuples:
+      - user: tenant:hosp_a#nurse
+        relation: nurse
+        object: tenant:hosp_a
+      - user: tenant:hosp_a
+        relation: tenant
+        object: ward:med_surge_1
+      - user: user:nurse_elena
+        relation: assigned_nurse
+        object: ward:med_surge_1
+      - user: ward:med_surge_1
+        relation: ward
+        object: shift:ms1_day_0700
+      - user: user:nurse_elena
+        relation: active_clinician
+        object: shift:ms1_day_0700
+      - user: tenant:hosp_a
+        relation: tenant
+        object: patient_chart:chart_10042
+      - user: shift:ms1_day_0700
+        relation: active_shift
+        object: patient_chart:chart_10042
+    check:
+      - user: user:nurse_elena
+        object: patient_chart:chart_10042
+        assertions:
+          can_view: true
+          can_edit: true
+          can_chart_flowsheet: true
+          can_place_orders: false
+          can_view_billing: false
+      - user: user:nurse_unassigned
+        object: patient_chart:chart_10042
+        assertions:
+          can_view: false
+          can_chart_flowsheet: false
+
+  - name: Segregated inventory alerts (Pharmacy vs. Maintenance)
+    tuples:
+      - user: user:pharm_marco
+        relation: pharmacist
+        object: tenant:hosp_a
+      - user: user:maint_leo
+        relation: maintenance_tech
+        object: tenant:hosp_a
+      - user: tenant:hosp_a
+        relation: tenant
+        object: inventory_item:med_ceftriaxone_lot9
+      - user: tenant:hosp_a
+        relation: tenant
+        object: inventory_item:device_infusion_pump_402
+    check:
+      - user: user:pharm_marco
+        object: inventory_item:med_ceftriaxone_lot9
+        assertions:
+          can_view_medication_expiry: true
+          can_view_device_service: false
+      - user: user:maint_leo
+        object: inventory_item:device_infusion_pump_402
+        assertions:
+          can_view_device_service: true
+          can_view_medication_expiry: false
+
+  - name: PhilHealth separation of duties and Admin feature-flag control
+    tuples:
+      - user: user:admin_carlos
+        relation: sys_admin
+        object: tenant:hosp_a
+      - user: user:admit_ana
+        relation: admitting_staff
+        object: tenant:hosp_a
+      - user: user:bill_rey
+        relation: billing_specialist
+        object: tenant:hosp_a
+      - user: user:him_joy
+        relation: medical_records_staff
+        object: tenant:hosp_a
+      - user: user:doc_santos
+        relation: attending_provider
+        object: patient_chart:chart_10042
+      - user: tenant:hosp_a
+        relation: tenant
+        object: philhealth_claim:claim_10042
+      - user: patient_chart:chart_10042
+        relation: chart
+        object: philhealth_claim:claim_10042
+      - user: tenant:hosp_a
+        relation: tenant
+        object: feature_flag:philhealth_ecsa_v1
+    check:
+      - user: user:admit_ana
+        object: philhealth_claim:claim_10042
+        assertions:
+          can_verify_ecews: true
+          can_submit_eclaims: false
+          can_edit_cf4: false
+      - user: user:doc_santos
+        object: philhealth_claim:claim_10042
+        assertions:
+          can_edit_cf4: true
+          can_submit_eclaims: false
+      - user: user:bill_rey
+        object: philhealth_claim:claim_10042
+        assertions:
+          can_submit_eclaims: true
+          can_edit_cf4: false
+      - user: user:him_joy
+        object: philhealth_claim:claim_10042
+        assertions:
+          can_archive_csf: true
+          can_submit_eclaims: false
+      - user: user:admin_carlos
+        object: feature_flag:philhealth_ecsa_v1
+        assertions:
+          can_toggle: true
+      - user: user:bill_rey
+        object: feature_flag:philhealth_ecsa_v1
+        assertions:
+          can_toggle: false
+          can_view: true

@@ -1,5 +1,7 @@
 //! Framework-agnostic domain models, repository traits, and errors for `his-inventory`.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,6 +39,13 @@ impl InventoryItemId {
     }
 }
 
+/// Segregated operational alert target team (zero cross-team alert noise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlertAudience {
+    PharmacyOnly,
+    MaintenanceOnly,
+}
+
 /// Strict domain segregation between Pharmacy stock and Medical Devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "partition", rename_all = "snake_case")]
@@ -54,6 +63,15 @@ pub enum StockPartition {
 }
 
 impl StockPartition {
+    /// Returns the strictly segregated operational audience for alerts on this asset.
+    #[must_use]
+    pub const fn alert_audience(&self) -> AlertAudience {
+        match self {
+            Self::Pharmacy { .. } => AlertAudience::PharmacyOnly,
+            Self::MedicalDevice { .. } => AlertAudience::MaintenanceOnly,
+        }
+    }
+
     /// Returns `true` when pharmacy stock is expired or within `alert_days` of expiry.
     #[must_use]
     pub fn requires_expiration_alert(&self, today: NaiveDate, alert_days: i64) -> bool {
@@ -78,6 +96,37 @@ impl StockPartition {
     }
 }
 
+/// Single-pass QR/RFID room scan batch for medical device inventory audits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomScanBatch {
+    pub room_id: String,
+    pub scanned_asset_tags: Vec<String>,
+}
+
+impl RoomScanBatch {
+    /// Validates room identifier and deduplicates scanned QR/chip tags deterministically.
+    pub fn deduplicated(room_id: &str, raw_tags: &[&str]) -> Result<Self, InventoryDomainError> {
+        let room = room_id.trim();
+        if room.is_empty() {
+            return Err(InventoryDomainError::InvalidRoomScan);
+        }
+        let mut unique = BTreeSet::new();
+        for tag in raw_tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                unique.insert(trimmed.to_owned());
+            }
+        }
+        if unique.is_empty() {
+            return Err(InventoryDomainError::InvalidRoomScan);
+        }
+        Ok(Self {
+            room_id: room.to_owned(),
+            scanned_asset_tags: unique.into_iter().collect(),
+        })
+    }
+}
+
 /// Framework-agnostic repository contract for segregated inventory records.
 pub trait InventoryRepository: Send + Sync {
     /// Checks whether an item exists strictly inside the caller's tenant boundary.
@@ -95,6 +144,8 @@ pub enum InventoryDomainError {
     InvalidTenantContext,
     #[error("invalid inventory item identifier")]
     InvalidItemId,
+    #[error("invalid room scan batch; room ID and at least one tag required")]
+    InvalidRoomScan,
     #[error("cross-partition stock operation is forbidden")]
     PartitionViolation,
     #[error("inventory persistence unavailable")]
@@ -119,9 +170,22 @@ mod tests {
             next_maintenance_on: NaiveDate::from_ymd_opt(2026, 5, 30).expect("date"),
         };
 
+        assert_eq!(med.alert_audience(), AlertAudience::PharmacyOnly);
+        assert_eq!(pump.alert_audience(), AlertAudience::MaintenanceOnly);
         assert!(med.requires_expiration_alert(today, 30));
         assert!(!med.requires_maintenance(today));
         assert!(pump.requires_maintenance(today));
         assert!(!pump.requires_expiration_alert(today, 30));
+    }
+
+    #[test]
+    fn room_scan_batch_deduplicates_tags_and_rejects_empty() {
+        let batch =
+            RoomScanBatch::deduplicated("ICU-104B", &["QR-1", "QR-2", "QR-1"]).expect("valid scan");
+        assert_eq!(batch.scanned_asset_tags, vec!["QR-1", "QR-2"]);
+        assert_eq!(
+            RoomScanBatch::deduplicated("", &["QR-1"]),
+            Err(InventoryDomainError::InvalidRoomScan)
+        );
     }
 }

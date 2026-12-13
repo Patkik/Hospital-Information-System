@@ -1,0 +1,107 @@
+model
+  schema 1.1
+
+type user
+
+type tenant
+  relations
+    define sys_admin: [user]
+    define admitting_staff: [user]
+    define nurse: [user]
+    define provider: [user]
+    define pharmacist: [user]
+    define dietitian: [user]
+    define maintenance_tech: [user]
+    define billing_specialist: [user]
+    define medical_records_staff: [user]
+    define lab_imaging_tech: [user]
+
+    define clinical_staff: nurse or provider or pharmacist or dietitian or lab_imaging_tech
+    define member: sys_admin or admitting_staff or clinical_staff or maintenance_tech or billing_specialist or medical_records_staff
+
+    define can_manage_flags: sys_admin
+    define can_view_audit: sys_admin
+
+type ward
+  relations
+    define tenant: [tenant]
+    define assigned_nurse: [user]
+    define attending_provider: [user]
+
+    define can_view_roster: assigned_nurse or attending_provider
+
+type shift
+  relations
+    define ward: [ward]
+    define active_clinician: [user]
+
+    define can_claim_patient: active_clinician
+
+type patient_chart
+  relations
+    define tenant: [tenant]
+    define ward: [ward]
+    define active_shift: [shift]
+    define patient_self: [user]
+
+    # Direct clinical/operational relationships
+    define admitting: [user] or admitting_staff from tenant
+    define attending_provider: [user] or attending_provider from ward
+    define shift_nurse: [user] or active_clinician from active_shift
+    define pharmacist: [user] or pharmacist from tenant
+    define dietitian: [user] or dietitian from tenant
+    define lab_tech: [user] or lab_imaging_tech from tenant
+    define billing: [user] or billing_specialist from tenant
+    define medical_records: [user] or medical_records_staff from tenant
+
+    # Capability-driven UI vectors evaluated by his-bff
+    define can_view: admitting or attending_provider or shift_nurse or pharmacist or dietitian or lab_tech or billing or medical_records or patient_self
+    define can_edit: admitting or attending_provider or shift_nurse
+    define can_delete: [user]
+    define can_share: attending_provider or medical_records
+
+    # Fine-grained clinical & operational capabilities
+    define can_chart_flowsheet: shift_nurse or attending_provider
+    define can_place_orders: attending_provider
+    define can_verify_meds: pharmacist
+    define can_view_dietary: dietitian or shift_nurse or attending_provider
+    define can_post_lab_results: lab_tech
+    define can_view_billing: billing
+    define can_print_records: medical_records or patient_self
+
+type mar_entry
+  relations
+    define chart: [patient_chart]
+    define double_scan_verified_by: [user]
+
+    define can_view: can_view from chart
+    define can_administer: double_scan_verified_by and can_chart_flowsheet from chart
+
+type inventory_item
+  relations
+    define tenant: [tenant]
+    # Segregated ledgers: Pharmacy medication stock vs. Maintenance devices/equipment
+    define medication_lot_owner: pharmacist from tenant
+    define medical_device_owner: maintenance_tech from tenant
+
+    define can_view_medication_expiry: medication_lot_owner
+    define can_view_device_service: medical_device_owner
+    define can_edit: medication_lot_owner or medical_device_owner
+
+type philhealth_claim
+  relations
+    define tenant: [tenant]
+    define chart: [patient_chart]
+
+    define can_verify_ecews: admitting_staff from tenant or billing_specialist from tenant
+    define can_edit_cf4: attending_provider from chart
+    define can_submit_eclaims: billing_specialist from tenant
+    define can_archive_csf: medical_records_staff from tenant
+    define can_view: can_verify_ecews or can_edit_cf4 or can_submit_eclaims or can_archive_csf
+
+type feature_flag
+  relations
+    define tenant: [tenant]
+
+    define can_toggle: sys_admin from tenant
+    define can_view: member from tenant

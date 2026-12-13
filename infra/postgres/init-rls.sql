@@ -12,15 +12,6 @@ BEGIN
 END
 $$;
 
--- Create isolated schemas owned by each bounded-context crate.
-CREATE SCHEMA IF NOT EXISTS admitting;
-CREATE SCHEMA IF NOT EXISTS charting;
-CREATE SCHEMA IF NOT EXISTS orders_mar;
-CREATE SCHEMA IF NOT EXISTS inventory;
-CREATE SCHEMA IF NOT EXISTS billing;
-CREATE SCHEMA IF NOT EXISTS interop;
-CREATE SCHEMA IF NOT EXISTS bff_auth;
-
 -- Fail-closed tenant context helper used by all RLS policies.
 -- Returns NULL whenever app.current_tenant_id is unset or empty, denying all rows.
 CREATE OR REPLACE FUNCTION public.his_current_tenant_id()
@@ -31,5 +22,5 @@ AS $$
     SELECT NULLIF(current_setting('app.current_tenant_id', true), '')::uuid;
 $$;
 
-GRANT USAGE ON SCHEMA admitting, charting, orders_mar, inventory, billing, interop, bff_auth TO his_app;
+GRANT USAGE ON SCHEMA public TO his_app;
 GRANT EXECUTE ON FUNCTION public.his_current_tenant_id() TO his_app;

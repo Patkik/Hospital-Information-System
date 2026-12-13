@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Single deployable binary entrypoint for the HIS Evolutionary Modular Monolith (`his-bff`).
+//! Single deployable binary entrypoint for the HIS Evolutionary Modular Monolith (`his-server`).
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -36,18 +36,18 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
-        .with_context(|| format!("failed to bind his-bff listener on {bind_addr}"))?;
+        .with_context(|| format!("failed to bind his-server listener on {bind_addr}"))?;
 
-    tracing::info!(%bind_addr, "starting HIS modular monolith BFF");
+    tracing::info!(%bind_addr, "starting HIS modular monolith server");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("his-bff server terminated unexpectedly")?;
+        .context("his-server terminated unexpectedly")?;
 
     Ok(())
 }
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("received shutdown signal, draining his-bff");
+    tracing::info!("received shutdown signal, draining his-server");
 }

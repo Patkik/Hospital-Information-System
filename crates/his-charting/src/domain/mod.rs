@@ -1,12 +1,16 @@
 //! Framework-agnostic domain models, repository traits, and errors for `his-charting`.
 
 use chrono::{DateTime, Duration, Utc};
+use his_admin::domain::RolloutState;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 /// Standard inpatient clinical shift window: 8 hours (28,800 seconds).
 pub const STANDARD_SHIFT_HOURS: i64 = 8;
+
+/// Extended inpatient clinical shift window: 12 hours (43,200 seconds).
+pub const EXTENDED_SHIFT_HOURS: i64 = 12;
 
 /// Strongly-typed tenant boundary identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -21,6 +25,148 @@ impl TenantId {
             return Err(ChartingDomainError::InvalidTenantContext);
         }
         Ok(Self(parsed))
+    }
+}
+
+/// Hospital clinical units supported by the Ward & Unit switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HospitalUnit {
+    MedSurge1,
+    MedSurge2,
+    MedSurge3,
+    Icu,
+    Ob,
+    Or,
+}
+
+/// Roster filtering mode (Full Ward vs My Own Patient List).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RosterScope {
+    FullWard,
+    MyOwnList,
+}
+
+/// Top-level 7 Epic-aligned patient chart navigation tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChartTab {
+    ChartReview,
+    Flowsheet,
+    Mar,
+    Notes,
+    ResultReview,
+    AdmitDischarge,
+    Orders,
+}
+
+/// 12 clinical flowsheet time-interval columns (`1min` to `24Hr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlowsheetInterval {
+    Min1,
+    Min5,
+    Min10,
+    Min15,
+    Min30,
+    Hr1,
+    Hr2,
+    Hr4,
+    Hr6,
+    Hr8,
+    Hr12,
+    Hr24,
+}
+
+/// Single line inside a one-click Flowsheet Macro requiring explicit clinician sign-off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowsheetMacroLine {
+    pub field: String,
+    pub value: String,
+    pub clinician_verified: bool,
+}
+
+/// Batch submission for Flowsheet Macros; rejects save if ANY line is unverified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowsheetMacroSubmission {
+    pub interval: FlowsheetInterval,
+    pub lines: Vec<FlowsheetMacroLine>,
+}
+
+impl FlowsheetMacroSubmission {
+    /// Enforces mandatory line-by-line clinician verification before persisting.
+    pub fn validate(&self) -> Result<(), ChartingDomainError> {
+        if self.lines.is_empty() || self.lines.iter().any(|l| !l.clinician_verified) {
+            return Err(ChartingDomainError::MacroLineVerificationRequired);
+        }
+        Ok(())
+    }
+}
+
+/// Non-legal clinical scratchpad sticky note (Yellow = personal, Blue = specialty/team).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StickyNoteKind {
+    YellowPersonal,
+    BlueSpecialty,
+}
+
+/// Scratchpad note explicitly flagged `is_legal_record = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyNote {
+    pub kind: StickyNoteKind,
+    pub body: String,
+    pub is_legal_record: bool,
+}
+
+impl StickyNote {
+    /// Constructs a scratchpad Sticky Note guaranteed not to be part of the legal medical record.
+    #[must_use]
+    pub fn new(kind: StickyNoteKind, body: impl Into<String>) -> Self {
+        Self {
+            kind,
+            body: body.into(),
+            is_legal_record: false,
+        }
+    }
+}
+
+/// PhilHealth CF4 clinical summary domain model (defaults to `STAGED_MOCK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cf4ClinicalSummary {
+    pub chief_complaint: String,
+    pub admitting_diagnosis: String,
+    pub discharge_diagnosis: String,
+    pub hpi: String,
+    pub history: String,
+    pub ros: String,
+    pub patient_age_years: u8,
+    pub bp_systolic_mmhg: Option<u16>,
+    pub bp_diastolic_mmhg: Option<u16>,
+    pub height_cm: u16,
+    pub weight_kg: u16,
+    pub course_in_ward: String,
+    pub rollout_state: RolloutState,
+}
+
+impl Cf4ClinicalSummary {
+    /// Validates mandatory CF4 clinical fields, including BP requirement for age >= 3 years.
+    pub fn validate(&self) -> Result<(), ChartingDomainError> {
+        let required = [
+            &self.chief_complaint,
+            &self.admitting_diagnosis,
+            &self.discharge_diagnosis,
+            &self.hpi,
+            &self.course_in_ward,
+        ];
+        if required.iter().any(|s| s.trim().is_empty())
+            || self.height_cm == 0
+            || self.weight_kg == 0
+        {
+            return Err(ChartingDomainError::IncompleteCf4Summary);
+        }
+        if self.patient_age_years >= 3
+            && (self.bp_systolic_mmhg.is_none() || self.bp_diastolic_mmhg.is_none())
+        {
+            return Err(ChartingDomainError::Cf4BloodPressureRequired);
+        }
+        Ok(())
     }
 }
 
@@ -44,7 +190,15 @@ impl WardId {
     }
 }
 
-/// Enforced 8-hour ward shift assignment window paired with OpenFGA tuple lifecycle.
+/// Shift Sign-In / Sign-Out intent pairing OpenFGA tuple mutation and consistency mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ShiftTransitionIntent {
+    SignIn { duration_seconds: i64 },
+    SignOut { require_higher_consistency: bool },
+}
+
+/// Enforced 8-hour (or 12-hour adjustable) ward shift assignment window paired with OpenFGA tuple lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShiftWindow {
     pub tenant_id: TenantId,
@@ -66,6 +220,21 @@ impl ShiftWindow {
             ward_id,
             started_at,
             ends_at: started_at + Duration::hours(STANDARD_SHIFT_HOURS),
+        }
+    }
+
+    /// Creates an exact 12-hour extended shift window (`43200s`) starting at `started_at`.
+    #[must_use]
+    pub fn twelve_hours_from(
+        tenant_id: TenantId,
+        ward_id: WardId,
+        started_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            tenant_id,
+            ward_id,
+            started_at,
+            ends_at: started_at + Duration::hours(EXTENDED_SHIFT_HOURS),
         }
     }
 
@@ -95,6 +264,12 @@ pub enum ChartingDomainError {
     InvalidWardId,
     #[error("shift window expired or signed out")]
     ShiftInactive,
+    #[error("all flowsheet macro lines require explicit clinician verification")]
+    MacroLineVerificationRequired,
+    #[error("CF4 summary is missing required clinical fields")]
+    IncompleteCf4Summary,
+    #[error("CF4 requires blood pressure for patients aged 3 years and above")]
+    Cf4BloodPressureRequired,
     #[error("charting persistence unavailable")]
     PersistenceUnavailable,
 }
@@ -104,16 +279,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eight_hour_shift_expires_fail_closed_at_boundary() {
+    fn eight_and_twelve_hour_shifts_expire_fail_closed_at_boundary() {
         let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111").expect("tenant");
         let ward = WardId::parse("icu-1").expect("ward");
         let start = DateTime::parse_from_rfc3339("2026-06-01T07:00:00Z")
             .expect("start")
             .with_timezone(&Utc);
-        let shift = ShiftWindow::eight_hours_from(tenant, ward, start);
+        let shift_8h = ShiftWindow::eight_hours_from(tenant, ward.clone(), start);
+        assert!(shift_8h.is_active_at(start));
+        assert!(shift_8h.is_active_at(start + Duration::hours(7) + Duration::minutes(59)));
+        assert!(!shift_8h.is_active_at(start + Duration::hours(8)));
 
-        assert!(shift.is_active_at(start));
-        assert!(shift.is_active_at(start + Duration::hours(7) + Duration::minutes(59)));
-        assert!(!shift.is_active_at(start + Duration::hours(8)));
+        let shift_12h = ShiftWindow::twelve_hours_from(tenant, ward, start);
+        assert!(shift_12h.is_active_at(start + Duration::hours(11) + Duration::minutes(30)));
+        assert!(!shift_12h.is_active_at(start + Duration::hours(12)));
+    }
+
+    #[test]
+    fn flowsheet_macros_require_line_by_line_verification_and_sticky_notes_stay_non_legal() {
+        let unverified = FlowsheetMacroSubmission {
+            interval: FlowsheetInterval::Hr4,
+            lines: vec![
+                FlowsheetMacroLine {
+                    field: "Neuro".to_owned(),
+                    value: "Alert & oriented x4".to_owned(),
+                    clinician_verified: true,
+                },
+                FlowsheetMacroLine {
+                    field: "Respiratory".to_owned(),
+                    value: "Clear bilaterally".to_owned(),
+                    clinician_verified: false,
+                },
+            ],
+        };
+        assert_eq!(
+            unverified.validate(),
+            Err(ChartingDomainError::MacroLineVerificationRequired)
+        );
+
+        let note = StickyNote::new(StickyNoteKind::YellowPersonal, "Follow up BMP at 14:00");
+        assert!(!note.is_legal_record);
+    }
+
+    #[test]
+    fn cf4_requires_blood_pressure_for_age_three_and_above() {
+        let summary = Cf4ClinicalSummary {
+            chief_complaint: "Productive cough".to_owned(),
+            admitting_diagnosis: "CAP".to_owned(),
+            discharge_diagnosis: "CAP resolved".to_owned(),
+            hpi: "3 days fever".to_owned(),
+            history: "None".to_owned(),
+            ros: "Positive cough".to_owned(),
+            patient_age_years: 5,
+            bp_systolic_mmhg: None,
+            bp_diastolic_mmhg: None,
+            height_cm: 110,
+            weight_kg: 18,
+            course_in_ward: "IV antibiotics completed".to_owned(),
+            rollout_state: RolloutState::StagedMock,
+        };
+        assert_eq!(
+            summary.validate(),
+            Err(ChartingDomainError::Cf4BloodPressureRequired)
+        );
     }
 }
