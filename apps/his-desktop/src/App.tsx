@@ -1,5 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createHisClient } from "./api/hisClient";
+import {
+  DEFAULT_SMART_PHRASES,
+  SMART_LIST_OPTIONS,
+  canSignClinicalNote,
+  expandSmartTools,
+  findWildcardSpans,
+} from "./domain/smartTools";
 import {
   PatientListWorkspace,
   resolveCapabilitiesAfterSignOut,
@@ -101,6 +108,8 @@ export function App() {
   const [acknowledgedInBasketIds, setAcknowledgedInBasketIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [signedNoteIds, setSignedNoteIds] = useState<Record<string, string>>({});
+  const noteEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const [showEpicMenu, setShowEpicMenu] = useState(false);
   const [showChartSearch, setShowChartSearch] = useState(false);
   const [chartSearchQuery, setChartSearchQuery] = useState("");
@@ -200,13 +209,18 @@ export function App() {
       } else if (action === "SMARTLIST_WILDCARD_JUMP" && activeTab && effectiveCapabilities.can_edit) {
         e.preventDefault();
         setActiveChartTab("Notes");
-        setTabStore((prev) =>
-          updateTabNoteDraft(
-            prev,
-            activeTab.tabId,
-            `${activeTab.noteDraft} [SmartList: afebrile / normotensive]`.trim(),
-          ),
-        );
+        const spans = findWildcardSpans(activeTab.noteDraft);
+        if (spans.length > 0 && noteEditorRef.current) {
+          const cur = noteEditorRef.current.selectionEnd ?? 0;
+          const nextSpan = spans.find((s) => s.start >= cur) ?? spans[0];
+          noteEditorRef.current.focus();
+          noteEditorRef.current.setSelectionRange(nextSpan.start, nextSpan.end);
+          setStatusBanner(
+            `F2 jumped to '***' wildcard (${spans.length} remaining) at offset ${nextSpan.start}.`,
+          );
+        } else {
+          setStatusBanner("No unresolved '***' wildcards in note draft.");
+        }
       } else if (action === "FLOWSHEET_COMMENT") {
         e.preventDefault();
         setActiveChartTab("Flowsheet");
@@ -1107,81 +1121,163 @@ export function App() {
               </section>
             )}
 
-            {activeChartTab === "Notes" && activeTab && (
-              <section className="panel">
-                <div className="row-between">
-                  <h3>Clinical Notes (Tab-Isolated Draft + F2 SmartList + Non-Legal Sticky Notes)</h3>
-                  <button
-                    type="button"
-                    className="btn-secondary"
+            {activeChartTab === "Notes" && activeTab && (() => {
+              const latestV = activePatient.vitals7Day[activePatient.vitals7Day.length - 1];
+              const smartCtx = {
+                fullName: activePatient.fullName,
+                ageYears: activePatient.ageYears,
+                mrn: activePatient.mrn,
+                latestVitals: latestV
+                  ? `HR ${latestV.hr}, BP ${latestV.sbp}/${latestV.dbp}, SpO2 ${latestV.spo2}% (${latestV.o2Note})`
+                  : "Pending",
+                allergies: activePatient.allergies,
+              };
+              const signCheck = canSignClinicalNote(activeTab.noteDraft);
+              const wildcardSpans = findWildcardSpans(activeTab.noteDraft);
+              return (
+                <section className="panel">
+                  <div className="row-between">
+                    <h3>Clinical Notes (SmartTools + F2 `***` Jump + Non-Legal Sticky Notes)</h3>
+                    <div className="btn-group">
+                      {Object.keys(DEFAULT_SMART_PHRASES).map((phraseKey) => (
+                        <button
+                          key={phraseKey}
+                          type="button"
+                          className="btn-secondary"
+                          disabled={!effectiveCapabilities.can_edit}
+                          onClick={() =>
+                            setTabStore((s) => {
+                              const nextText = expandSmartTools(
+                                `${activeTab.noteDraft}\n${phraseKey}`.trim(),
+                                smartCtx,
+                              );
+                              return updateTabNoteDraft(s, activeTab.tabId, nextText);
+                            })
+                          }
+                        >
+                          Insert {phraseKey}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="btn-group" aria-label="SmartList Dropdown Pickers">
+                    {Object.entries(SMART_LIST_OPTIONS).map(([listName, choices]) => (
+                      <label key={listName} className="ward-label">
+                        <span>{listName}</span>
+                        <select
+                          defaultValue=""
+                          disabled={!effectiveCapabilities.can_edit}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val) return;
+                            setTabStore((s) => {
+                              const draft = activeTab.noteDraft;
+                              const replaced = draft.includes("***")
+                                ? draft.replace("***", val)
+                                : `${draft} ${val}`.trim();
+                              return updateTabNoteDraft(s, activeTab.tabId, replaced);
+                            });
+                            e.target.value = "";
+                          }}
+                        >
+                          <option value="">-- SmartList ({listName}) --</option>
+                          {choices.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
+                  </div>
+
+                  <textarea
+                    ref={noteEditorRef}
+                    rows={6}
+                    className="note-editor"
                     disabled={!effectiveCapabilities.can_edit}
-                    onClick={() =>
-                      setTabStore((s) =>
-                        updateTabNoteDraft(
-                          s,
-                          activeTab.tabId,
-                          `${activeTab.noteDraft}\n.cap_progress — Afebrile, weaning O2 as tolerated, continue IV cefTRIAXone.`.trim(),
-                        ),
-                      )
-                    }
+                    value={activeTab.noteDraft}
+                    onChange={(e) => {
+                      const expanded = expandSmartTools(e.target.value, smartCtx);
+                      setTabStore((s) => updateTabNoteDraft(s, activeTab.tabId, expanded));
+                    }}
+                    placeholder="Type .cap_progress, @NAME@, @VITALS@, @ALLERGIES@, or *** wildcards (F2 jumps)..."
+                  />
+
+                  <div
+                    className={wildcardSpans.length > 0 ? "badge badge-alert" : "badge badge-info"}
+                    role="status"
                   >
-                    Insert `.cap_progress` SmartPhrase
-                  </button>
-                </div>
-                <textarea
-                  rows={6}
-                  className="note-editor"
-                  disabled={!effectiveCapabilities.can_edit}
-                  value={activeTab.noteDraft}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setTabStore((s) => updateTabNoteDraft(s, activeTab.tabId, val));
-                  }}
-                  placeholder="Write clinical note scoped strictly to this patient tab..."
-                />
-                <div className="sticky-grid">
-                  <div className="sticky-yellow">
-                    <strong>Personal Sticky Note (Yellow — Non-Legal Scratchpad)</strong>
-                    <textarea
-                      rows={3}
-                      value={activeTab.stickyNotePersonal}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setTabStore((s) =>
-                          updateTabStickyNotes(s, activeTab.tabId, val, activeTab.stickyNoteSpecialty),
+                    {wildcardSpans.length > 0
+                      ? `⛔ ${signCheck.reason}`
+                      : `✓ ${signCheck.reason}`}
+                  </div>
+
+                  <div className="sticky-grid">
+                    <div className="sticky-yellow">
+                      <strong>Personal Sticky Note (Yellow — Non-Legal Scratchpad)</strong>
+                      <textarea
+                        rows={3}
+                        value={activeTab.stickyNotePersonal}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTabStore((s) =>
+                            updateTabStickyNotes(s, activeTab.tabId, val, activeTab.stickyNoteSpecialty),
+                          );
+                        }}
+                      />
+                    </div>
+                    <div className="sticky-blue">
+                      <strong>Team / Specialty Sticky Note (Blue — Non-Legal Scratchpad)</strong>
+                      <textarea
+                        rows={3}
+                        value={activeTab.stickyNoteSpecialty}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTabStore((s) =>
+                            updateTabStickyNotes(s, activeTab.tabId, activeTab.stickyNotePersonal, val),
+                          );
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="btn-group">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!effectiveCapabilities.can_edit}
+                      onClick={() => {
+                        const payload = buildTabSubmissionPayload(tabStore, activeTab.tabId);
+                        setStatusBanner(
+                          `Note draft staged for ${payload.mrn} (${payload.noteDraft.length} chars, isolated to tab ${activeTab.tabId}).`,
                         );
                       }}
-                    />
-                  </div>
-                  <div className="sticky-blue">
-                    <strong>Team / Specialty Sticky Note (Blue — Non-Legal Scratchpad)</strong>
-                    <textarea
-                      rows={3}
-                      value={activeTab.stickyNoteSpecialty}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setTabStore((s) =>
-                          updateTabStickyNotes(s, activeTab.tabId, activeTab.stickyNotePersonal, val),
+                    >
+                      Save Isolated Note Draft
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={!effectiveCapabilities.can_edit || !signCheck.allowed}
+                      onClick={() => {
+                        const stamp = new Date().toLocaleTimeString();
+                        setSignedNoteIds((prev) => ({ ...prev, [activeTab.tabId]: stamp }));
+                        setStatusBanner(
+                          `Legal clinical note signed for ${activePatient.mrn} at ${stamp}.`,
                         );
                       }}
-                    />
+                    >
+                      {signedNoteIds[activeTab.tabId]
+                        ? `✓ Signed (${signedNoteIds[activeTab.tabId]})`
+                        : signCheck.allowed
+                          ? "Sign Legal Note"
+                          : "🔒 Resolve *** Wildcards to Sign"}
+                    </button>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!effectiveCapabilities.can_edit}
-                  onClick={() => {
-                    const payload = buildTabSubmissionPayload(tabStore, activeTab.tabId);
-                    setStatusBanner(
-                      `Note draft staged for ${payload.mrn} (${payload.noteDraft.length} chars, isolated to tab ${activeTab.tabId}).`,
-                    );
-                  }}
-                >
-                  Save Isolated Note Draft
-                </button>
-              </section>
-            )}
+                </section>
+              );
+            })()}
 
             {activeChartTab === "Result Review" && (
               <section className="panel">
