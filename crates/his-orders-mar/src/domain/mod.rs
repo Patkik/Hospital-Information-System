@@ -91,6 +91,11 @@ impl LabSpecimenStatus {
         }
         Ok(next)
     }
+
+    /// Alias enforcing the strict single-step Lab specimen lifecycle transition.
+    pub fn advance(self, next: Self) -> Result<Self, OrdersMarDomainError> {
+        self.advance_to(next)
+    }
 }
 
 /// Thermal lab/specimen sticker label DTO (carries 3-point identity + specimen ID).
@@ -207,6 +212,127 @@ impl MarCf4CostRollup {
     }
 }
 
+/// Evaluated OurPractice Advisory (OPA) decision for Sepsis Navigator & Time Zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SepsisOpaResult {
+    pub triggered: bool,
+    pub sirs_criteria_met: u8,
+    pub organ_dysfunction: bool,
+    pub recommended_bundle: &'static str,
+    pub time_zero_note: &'static str,
+}
+
+/// Integer-scaled Sepsis OPA clinical rule evaluator (no binary floats).
+#[derive(Debug, Clone, Copy)]
+pub struct SepsisOpaAssessment;
+
+impl SepsisOpaAssessment {
+    /// Evaluates sepsis alert using scaled integer inputs:
+    /// `lactate_mmol_x10` (e.g., 28 = 2.8 mmol/L), `temp_c_x10` (389 = 38.9 C), `wbc_x10` (162 = 16.2).
+    #[must_use]
+    pub fn evaluate(
+        lactate_mmol_x10: u16,
+        temp_c_x10: u16,
+        hr_bpm: u16,
+        sbp_mmhg: u16,
+        wbc_x10: u16,
+    ) -> SepsisOpaResult {
+        let mut sirs: u8 = 0;
+        if temp_c_x10 >= 380 || temp_c_x10 <= 360 {
+            sirs += 1;
+        }
+        if hr_bpm > 90 {
+            sirs += 1;
+        }
+        if !(40..=120).contains(&wbc_x10) {
+            sirs += 1;
+        }
+        let organ_dysfunction = lactate_mmol_x10 >= 20 || sbp_mmhg < 90;
+        let triggered = sirs >= 2 && organ_dysfunction;
+        SepsisOpaResult {
+            triggered,
+            sirs_criteria_met: sirs,
+            organ_dysfunction,
+            recommended_bundle: if triggered {
+                "SEPSIS_3HR_BUNDLE"
+            } else {
+                "ROUTINE_MONITORING"
+            },
+            time_zero_note: if triggered {
+                "Time Zero activated: initiate blood cultures, lactate, broad-spectrum IV antibiotics, and 30 mL/kg crystalloid review."
+            } else {
+                "Sepsis OPA threshold not met."
+            },
+        }
+    }
+}
+
+/// Adult Deterioration Index (DI) acuity score (`0..=100`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeteriorationIndexScore {
+    pub score_0_to_100: u8,
+    pub acuity: &'static str,
+}
+
+impl DeteriorationIndexScore {
+    /// Computes an integer-bounded Deterioration Index from core vitals.
+    #[must_use]
+    pub fn compute(hr_bpm: u16, sbp_mmhg: u16, spo2_pct: u16, temp_c_x10: u16) -> Self {
+        let mut score: u16 = 10;
+        if !(50..=110).contains(&hr_bpm) {
+            score += 20;
+        } else if hr_bpm > 95 {
+            score += 10;
+        }
+        if sbp_mmhg < 90 {
+            score += 25;
+        } else if sbp_mmhg < 100 {
+            score += 10;
+        }
+        if spo2_pct < 92 {
+            score += 25;
+        } else if spo2_pct < 95 {
+            score += 12;
+        }
+        if temp_c_x10 >= 385 || temp_c_x10 <= 355 {
+            score += 10;
+        }
+        let bounded = score.min(100) as u8;
+        let acuity = if bounded >= 50 {
+            "HIGH_RISK"
+        } else if bounded >= 30 {
+            "MODERATE_RISK"
+        } else {
+            "LOW_RISK"
+        };
+        Self {
+            score_0_to_100: bounded,
+            acuity,
+        }
+    }
+}
+
+/// Preset medication/order catalog entry preventing free-text ambiguity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetOrderCatalogItem {
+    pub code: String,
+    pub display_name: String,
+    pub department: OrderDepartment,
+    pub dosage_form: String,
+    pub route: String,
+    pub frequency: String,
+    pub is_controlled_substance: bool,
+}
+
+/// Validated order submission routed to a target clinical department.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderSubmission {
+    pub order_id: OrderId,
+    pub department: OrderDepartment,
+    pub summary: String,
+    pub epcs_disposition: Option<EpcsDisposition>,
+}
+
 /// Framework-agnostic repository contract for clinical orders and MAR entries.
 #[async_trait::async_trait]
 pub trait OrdersMarRepository: Send + Sync {
@@ -312,5 +438,20 @@ mod tests {
                 line_count: 1
             }
         );
+    }
+
+    #[test]
+    fn sepsis_opa_triggers_time_zero_and_order_set_on_elevated_lactate_and_sirs() {
+        let res = SepsisOpaAssessment::evaluate(28, 389, 114, 88, 162);
+        assert!(res.triggered);
+        assert_eq!(res.recommended_bundle, "SEPSIS_3HR_BUNDLE");
+        assert!(res.sirs_criteria_met >= 2);
+    }
+
+    #[test]
+    fn deterioration_index_scores_elevated_vitals() {
+        let di = DeteriorationIndexScore::compute(118, 86, 90, 389);
+        assert!(di.score_0_to_100 >= 50);
+        assert_eq!(di.acuity, "HIGH_RISK");
     }
 }

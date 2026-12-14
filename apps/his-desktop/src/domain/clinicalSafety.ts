@@ -316,11 +316,17 @@ export function formatBffErrorAlert(
 export async function bffFetchJson<T>(
   baseUrl: string,
   path: string,
-  options: { method?: "GET" | "POST"; body?: unknown; tenantId?: string } = {},
+  options: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    tenantId?: string;
+    extraHeaders?: Record<string, string>;
+  } = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
   const headers: Record<string, string> = {
     "X-Requested-With": "his-desktop",
+    ...(options.extraHeaders ?? {}),
   };
   if (options.tenantId) {
     headers["X-Tenant-Id"] = options.tenantId;

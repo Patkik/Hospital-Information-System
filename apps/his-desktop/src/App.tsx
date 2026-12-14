@@ -7,6 +7,7 @@ import {
   expandSmartTools,
   findWildcardSpans,
 } from "./domain/smartTools";
+import { OrdersSepsisPanel } from "./components/OrdersSepsisPanel";
 import {
   PatientListWorkspace,
   resolveCapabilitiesAfterSignOut,
@@ -1359,30 +1360,13 @@ export function App() {
             )}
 
             {activeChartTab === "Orders" && (
-              <section className="panel">
-                <h3>Orders &amp; Multi-Department Routing</h3>
-                <p className="muted">
-                  Route preset orders cleanly to Pharmacy, Lab, Imaging, Dietary, or Nursing with
-                  verified capability checks.
-                </p>
-                <div className="btn-group">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={!effectiveCapabilities.can_edit}
-                    onClick={() =>
-                      void handlePreviewZpl("CBC w/ Diff [LAB] — Stat Venipuncture")
-                    }
-                  >
-                    Preview Specimen Thermal Label
-                  </button>
-                </div>
-                {zplPreview && (
-                  <pre className="zpl-box" aria-label="Specimen Thermal Label ZPL">
-                    {zplPreview}
-                  </pre>
-                )}
-              </section>
+              <OrdersSepsisPanel
+                patientMrn={activePatient.mrn}
+                canEdit={effectiveCapabilities.can_edit}
+                onPreviewZpl={(summary) => void handlePreviewZpl(summary)}
+                zplPreview={zplPreview}
+                onStatusBanner={setStatusBanner}
+              />
             )}
           </main>
         </div>

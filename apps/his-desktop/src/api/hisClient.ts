@@ -42,11 +42,14 @@ export function createHisClient(baseUrl: string, tenantId: string): HisClient {
     baseUrl: cleanBase,
     tenantId,
     fetchCapabilities(resourceType, id, consistency = "higher") {
-      const suffix = consistency === "higher" ? "?consistency=higher" : "";
       return bffFetchJson(
         cleanBase,
-        `/api/v1/capabilities/${encodeURIComponent(resourceType)}/${encodeURIComponent(id)}${suffix}`,
-        { method: "GET", tenantId },
+        `/api/v1/capabilities/${encodeURIComponent(resourceType)}/${encodeURIComponent(id)}`,
+        {
+          method: "GET",
+          tenantId,
+          extraHeaders: consistency === "higher" ? { "x-his-consistency": "higher" } : undefined,
+        },
       );
     },
     signInWardShift(shiftId, durationHours) {

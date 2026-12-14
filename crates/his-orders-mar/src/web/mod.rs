@@ -10,7 +10,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{DoubleScanVerification, OrderId, OrdersMarDomainError, TenantId};
+use crate::domain::{
+    DoubleScanVerification, EpcsPrescribeCheck, LabSpecimenStatus, OrderDepartment, OrderId,
+    OrdersMarDomainError, SepsisOpaAssessment, SepsisOpaResult, TenantId,
+};
 
 const TENANT_HEADER: &str = "x-tenant-id";
 
@@ -131,8 +134,14 @@ struct DoubleScanResult {
 pub fn router() -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/orders", post(create_order))
         .route("/orders/{id}", get(get_order))
         .route("/orders/{id}/mar/double-scan", post(verify_mar_double_scan))
+        .route(
+            "/orders/{id}/specimen-transition",
+            post(transition_specimen),
+        )
+        .route("/patients/{id}/sepsis-opa", post(evaluate_sepsis_opa))
 }
 
 async fn health() -> Json<ModuleHealth> {
@@ -189,6 +198,119 @@ async fn verify_mar_double_scan(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateOrderPayload {
+    department: OrderDepartment,
+    catalog_code: String,
+    is_controlled: bool,
+    has_dea_number: Option<bool>,
+    push_mfa_verified: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedOrderResponse {
+    order_id: String,
+    department: OrderDepartment,
+    catalog_code: String,
+    status: &'static str,
+    epcs_disposition: Option<crate::domain::EpcsDisposition>,
+}
+
+async fn create_order(
+    headers: HeaderMap,
+    Json(payload): Json<CreateOrderPayload>,
+) -> Result<Json<CreatedOrderResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for order placement")?;
+
+    let epcs_disposition = if payload.is_controlled {
+        Some(
+            EpcsPrescribeCheck {
+                has_dea_number: payload.has_dea_number.unwrap_or(false),
+                push_mfa_verified: payload.push_mfa_verified.unwrap_or(false),
+            }
+            .evaluate()
+            .context("EPCS controlled substance verification failed")?,
+        )
+    } else {
+        None
+    };
+
+    Ok(Json(CreatedOrderResponse {
+        order_id: uuid::Uuid::new_v4().to_string(),
+        department: payload.department,
+        catalog_code: payload.catalog_code,
+        status: "ROUTED",
+        epcs_disposition,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecimenTransitionPayload {
+    current: LabSpecimenStatus,
+    next: LabSpecimenStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct SpecimenTransitionResponse {
+    order_id: OrderId,
+    stage: LabSpecimenStatus,
+}
+
+async fn transition_specimen(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<SpecimenTransitionPayload>,
+) -> Result<Json<SpecimenTransitionResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for specimen transition")?;
+    let order_id = OrderId::parse(&id).context("failed to parse order UUID path parameter")?;
+    let stage = payload
+        .current
+        .advance(payload.next)
+        .context("invalid lab specimen lifecycle transition")?;
+
+    Ok(Json(SpecimenTransitionResponse { order_id, stage }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SepsisOpaPayload {
+    lactate_mmol_x10: u16,
+    temp_c_x10: u16,
+    hr_bpm: u16,
+    sbp_mmhg: u16,
+    wbc_x10: u16,
+}
+
+async fn evaluate_sepsis_opa(
+    headers: HeaderMap,
+    Path(_id): Path<String>,
+    Json(payload): Json<SepsisOpaPayload>,
+) -> Result<Json<SepsisOpaResult>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for sepsis OPA evaluation")?;
+
+    Ok(Json(SepsisOpaAssessment::evaluate(
+        payload.lactate_mmol_x10,
+        payload.temp_c_x10,
+        payload.hr_bpm,
+        payload.sbp_mmhg,
+        payload.wbc_x10,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +365,38 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn specimen_transition_and_sepsis_opa_routes_enforce_lifecycle() {
+        let skipped = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/orders/22222222-2222-4222-8222-222222222222/specimen-transition")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"current":"OrderPlaced","next":"Resulted"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(skipped.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let sepsis = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/patients/mrn-1001/sepsis-opa")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"lactate_mmol_x10":28,"temp_c_x10":389,"hr_bpm":114,"sbp_mmhg":88,"wbc_x10":162}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(sepsis.status(), StatusCode::OK);
     }
 }
