@@ -1,5 +1,7 @@
 //! PostgreSQL RLS and Envelope Encryption infrastructure contracts for `his-charting`.
 
+pub mod pg_repo;
+
 use crate::domain::{ChartingDomainError, ShiftWindow, TenantId, WardId, WardShiftRepository};
 
 /// Owned PostgreSQL schema for `his-charting` tables.
@@ -35,8 +37,9 @@ pub trait EnvelopeCipher: Send + Sync {
 #[derive(Debug, Default)]
 pub struct PostgresWardShiftRepository;
 
+#[async_trait::async_trait]
 impl WardShiftRepository for PostgresWardShiftRepository {
-    fn find_active_shift(
+    async fn find_active_shift(
         &self,
         _tenant_id: TenantId,
         _ward_id: &WardId,

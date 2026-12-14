@@ -1,5 +1,7 @@
 //! PostgreSQL RLS and Envelope Encryption infrastructure contracts for `his-admitting`.
 
+pub mod pg_repo;
+
 use crate::domain::{
     AdmittingDomainError, Mrn, PatientAdmittingRepository, PatientChartSummary, TenantId,
 };
@@ -59,8 +61,9 @@ pub trait EnvelopeCipher: Send + Sync {
 #[derive(Debug, Default)]
 pub struct PostgresPatientAdmittingRepository;
 
+#[async_trait::async_trait]
 impl PatientAdmittingRepository for PostgresPatientAdmittingRepository {
-    fn find_summary_by_mrn(
+    async fn find_summary_by_mrn(
         &self,
         _tenant_id: TenantId,
         _mrn: &Mrn,

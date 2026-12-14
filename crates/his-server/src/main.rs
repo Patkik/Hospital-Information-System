@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 //! Single deployable binary entrypoint for the HIS Evolutionary Modular Monolith (`his-server`).
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use his_bff::{
-    domain::SessionCookiePolicy,
-    infrastructure::FailClosedOpenFgaClient,
+    domain::{AuthzClient, SessionCookiePolicy},
+    infrastructure::{FailClosedOpenFgaClient, HttpOpenFgaClient, OpenFgaConfig},
     web::{BffState, build_router},
 };
+use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[tokio::main]
@@ -29,9 +30,49 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .context("invalid HIS_BFF_BIND_ADDR socket address")?;
 
-    let state = BffState {
-        authz: Arc::new(FailClosedOpenFgaClient),
+    let _pg_pool = match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => {
+            let pool = PgPoolOptions::new()
+                .max_connections(16)
+                .connect_lazy(url.trim())
+                .context("invalid DATABASE_URL for TenantTx PostgreSQL pool")?;
+            tracing::info!("configured lazy TenantTx PostgreSQL connection pool");
+            Some(pool)
+        }
+        _ => {
+            tracing::warn!("DATABASE_URL not set; clinical DB writes remain fail-closed");
+            None
+        }
     };
+
+    let authz: Arc<dyn AuthzClient> = match (
+        std::env::var("OPENFGA_API_URL").ok(),
+        std::env::var("OPENFGA_STORE_ID").ok(),
+    ) {
+        (Some(api_url), Some(store_id))
+            if !api_url.trim().is_empty() && !store_id.trim().is_empty() =>
+        {
+            let cfg = OpenFgaConfig {
+                api_url,
+                store_id,
+                authorization_model_id: std::env::var("OPENFGA_MODEL_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty()),
+            };
+            let client = HttpOpenFgaClient::new(cfg, Duration::from_secs(3))
+                .context("failed to initialize HttpOpenFgaClient")?;
+            tracing::info!("configured live HttpOpenFgaClient");
+            Arc::new(client)
+        }
+        _ => {
+            tracing::warn!(
+                "OPENFGA_API_URL / OPENFGA_STORE_ID not set; using FailClosedOpenFgaClient"
+            );
+            Arc::new(FailClosedOpenFgaClient)
+        }
+    };
+
+    let state = BffState { authz };
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)

@@ -35,6 +35,14 @@ impl TenantId {
     pub fn as_uuid(self) -> Uuid {
         self.0
     }
+
+    /// Constructs from a verified non-nil UUID.
+    pub fn from_uuid(id: Uuid) -> Result<Self, AdminDomainError> {
+        if id.is_nil() {
+            return Err(AdminDomainError::InvalidTenantContext);
+        }
+        Ok(Self(id))
+    }
 }
 
 /// Staged rollout mode for PhilHealth and Admin-controlled capabilities.
@@ -159,9 +167,10 @@ pub fn authorize_transition(
 }
 
 /// Framework-agnostic repository contract for tenant feature flags.
+#[async_trait::async_trait]
 pub trait FeatureFlagRepository: Send + Sync {
     /// Looks up the tenant's configured rollout state for `module`.
-    fn find_rollout(
+    async fn find_rollout(
         &self,
         tenant: TenantId,
         module: &ModuleKey,
@@ -169,12 +178,12 @@ pub trait FeatureFlagRepository: Send + Sync {
 }
 
 /// Resolves the effective rollout state for `(tenant, module)`, defaulting fail-safe to `STAGED_MOCK`.
-pub fn resolve_rollout(
+pub async fn resolve_rollout(
     repo: &dyn FeatureFlagRepository,
     tenant: TenantId,
     module: &ModuleKey,
 ) -> Result<RolloutState, AdminDomainError> {
-    Ok(repo.find_rollout(tenant, module)?.unwrap_or_default())
+    Ok(repo.find_rollout(tenant, module).await?.unwrap_or_default())
 }
 
 /// Matchable domain errors for `his-admin`.
@@ -204,8 +213,9 @@ mod tests {
 
     struct EmptyFlagRepo;
 
+    #[async_trait::async_trait]
     impl FeatureFlagRepository for EmptyFlagRepo {
-        fn find_rollout(
+        async fn find_rollout(
             &self,
             _tenant: TenantId,
             _module: &ModuleKey,
@@ -220,11 +230,13 @@ mod tests {
         assert_eq!(RolloutState::default().as_str(), "STAGED_MOCK");
     }
 
-    #[test]
-    fn philhealth_staged_mock_applies_when_no_tenant_flag_exists() {
+    #[tokio::test]
+    async fn philhealth_staged_mock_applies_when_no_tenant_flag_exists() {
         let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111").expect("tenant");
         let module = ModuleKey::parse("philhealth.ecews").expect("module");
-        let resolved = resolve_rollout(&EmptyFlagRepo, tenant, &module).expect("resolve");
+        let resolved = resolve_rollout(&EmptyFlagRepo, tenant, &module)
+            .await
+            .expect("resolve");
         assert_eq!(resolved, RolloutState::StagedMock);
     }
 
@@ -284,13 +296,15 @@ mod tests {
         assert_eq!(audit.to_state, RolloutState::Pilot);
     }
 
-    #[test]
-    fn philhealth_staged_mock_registry_keys_match_canonical_catalog() {
+    #[tokio::test]
+    async fn philhealth_staged_mock_registry_keys_match_canonical_catalog() {
         let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111").expect("tenant");
         assert_eq!(PHILHEALTH_MODULES.len(), 6);
         for key in PHILHEALTH_MODULES {
             let parsed = ModuleKey::parse(key).expect("canonical PhilHealth module key");
-            let state = resolve_rollout(&EmptyFlagRepo, tenant, &parsed).expect("resolve");
+            let state = resolve_rollout(&EmptyFlagRepo, tenant, &parsed)
+                .await
+                .expect("resolve");
             assert_eq!(state, RolloutState::StagedMock);
         }
     }

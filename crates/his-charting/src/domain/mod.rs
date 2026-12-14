@@ -26,6 +26,20 @@ impl TenantId {
         }
         Ok(Self(parsed))
     }
+
+    /// Returns the underlying UUID value.
+    #[must_use]
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+
+    /// Constructs from a verified non-nil UUID.
+    pub fn from_uuid(id: Uuid) -> Result<Self, ChartingDomainError> {
+        if id.is_nil() {
+            return Err(ChartingDomainError::InvalidTenantContext);
+        }
+        Ok(Self(id))
+    }
 }
 
 /// Hospital clinical units supported by the Ward & Unit switcher.
@@ -188,6 +202,12 @@ impl WardId {
         }
         Ok(Self(slug.to_owned()))
     }
+
+    /// Returns the ward slug string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Shift Sign-In / Sign-Out intent pairing OpenFGA tuple mutation and consistency mode.
@@ -246,9 +266,10 @@ impl ShiftWindow {
 }
 
 /// Framework-agnostic repository contract for ward roster and shift persistence.
+#[async_trait::async_trait]
 pub trait WardShiftRepository: Send + Sync {
     /// Looks up an active shift window strictly within the caller's tenant boundary.
-    fn find_active_shift(
+    async fn find_active_shift(
         &self,
         tenant_id: TenantId,
         ward_id: &WardId,

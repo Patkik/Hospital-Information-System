@@ -24,6 +24,20 @@ impl TenantId {
         }
         Ok(Self(parsed))
     }
+
+    /// Returns the underlying UUID value.
+    #[must_use]
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+
+    /// Constructs from a verified non-nil UUID.
+    pub fn from_uuid(id: Uuid) -> Result<Self, BillingDomainError> {
+        if id.is_nil() {
+            return Err(BillingDomainError::InvalidTenantContext);
+        }
+        Ok(Self(id))
+    }
 }
 
 /// Billing account identifier for Whole Account Review.
@@ -39,6 +53,12 @@ impl BillingAccountId {
             return Err(BillingDomainError::InvalidAccountId);
         }
         Ok(Self(parsed))
+    }
+
+    /// Returns the underlying UUID value.
+    #[must_use]
+    pub fn as_uuid(self) -> Uuid {
+        self.0
     }
 }
 
@@ -256,9 +276,10 @@ pub fn render_cf4_staged_mock_xml(
 }
 
 /// Framework-agnostic repository contract for Whole Account Review and charge lines.
+#[async_trait::async_trait]
 pub trait BillingAccountRepository: Send + Sync {
     /// Checks whether a billing account exists strictly inside the caller's tenant boundary.
-    fn account_exists(
+    async fn account_exists(
         &self,
         tenant_id: TenantId,
         account_id: BillingAccountId,

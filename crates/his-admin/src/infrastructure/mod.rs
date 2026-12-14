@@ -1,5 +1,7 @@
 //! PostgreSQL RLS contracts and repository skeleton for `his-admin`.
 
+pub mod pg_repo;
+
 use crate::domain::{AdminDomainError, FeatureFlagRepository, ModuleKey, RolloutState, TenantId};
 
 /// Owned public-schema PostgreSQL tables for `his-admin`.
@@ -16,8 +18,9 @@ pub const RLS_SET_TENANT_SQL: &str = "SELECT set_config('app.current_tenant_id',
 #[derive(Debug, Default)]
 pub struct PostgresFeatureFlagRepository;
 
+#[async_trait::async_trait]
 impl FeatureFlagRepository for PostgresFeatureFlagRepository {
-    fn find_rollout(
+    async fn find_rollout(
         &self,
         _tenant: TenantId,
         _module: &ModuleKey,

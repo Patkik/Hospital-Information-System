@@ -1,5 +1,7 @@
 //! PostgreSQL RLS and Envelope Encryption infrastructure contracts for `his-billing`.
 
+pub mod pg_repo;
+
 use crate::domain::{BillingAccountId, BillingAccountRepository, BillingDomainError, TenantId};
 
 /// Owned PostgreSQL schema for `his-billing` tables.
@@ -35,8 +37,9 @@ pub trait EnvelopeCipher: Send + Sync {
 #[derive(Debug, Default)]
 pub struct PostgresBillingAccountRepository;
 
+#[async_trait::async_trait]
 impl BillingAccountRepository for PostgresBillingAccountRepository {
-    fn account_exists(
+    async fn account_exists(
         &self,
         _tenant_id: TenantId,
         _account_id: BillingAccountId,

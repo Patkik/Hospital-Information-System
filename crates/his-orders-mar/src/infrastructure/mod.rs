@@ -1,5 +1,7 @@
 //! PostgreSQL RLS and Envelope Encryption infrastructure contracts for `his-orders-mar`.
 
+pub mod pg_repo;
+
 use crate::domain::{OrderId, OrdersMarDomainError, OrdersMarRepository, TenantId};
 
 /// Owned PostgreSQL schema for `his-orders-mar` tables.
@@ -34,8 +36,9 @@ pub trait EnvelopeCipher: Send + Sync {
 #[derive(Debug, Default)]
 pub struct PostgresOrdersMarRepository;
 
+#[async_trait::async_trait]
 impl OrdersMarRepository for PostgresOrdersMarRepository {
-    fn order_exists(
+    async fn order_exists(
         &self,
         _tenant_id: TenantId,
         _order_id: OrderId,

@@ -18,6 +18,20 @@ impl TenantId {
         }
         Ok(Self(parsed))
     }
+
+    /// Returns the underlying UUID value.
+    #[must_use]
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+
+    /// Constructs from a verified non-nil UUID.
+    pub fn from_uuid(id: Uuid) -> Result<Self, OrdersMarDomainError> {
+        if id.is_nil() {
+            return Err(OrdersMarDomainError::InvalidTenantContext);
+        }
+        Ok(Self(id))
+    }
 }
 
 /// Clinical order identifier.
@@ -33,6 +47,12 @@ impl OrderId {
             return Err(OrdersMarDomainError::InvalidOrderId);
         }
         Ok(Self(parsed))
+    }
+
+    /// Returns the underlying UUID value.
+    #[must_use]
+    pub fn as_uuid(self) -> Uuid {
+        self.0
     }
 }
 
@@ -188,9 +208,10 @@ impl MarCf4CostRollup {
 }
 
 /// Framework-agnostic repository contract for clinical orders and MAR entries.
+#[async_trait::async_trait]
 pub trait OrdersMarRepository: Send + Sync {
     /// Verifies order existence strictly inside the caller's tenant boundary.
-    fn order_exists(
+    async fn order_exists(
         &self,
         tenant_id: TenantId,
         order_id: OrderId,

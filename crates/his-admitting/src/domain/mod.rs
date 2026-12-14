@@ -30,6 +30,14 @@ impl TenantId {
     pub fn as_uuid(self) -> Uuid {
         self.0
     }
+
+    /// Constructs from a verified non-nil UUID.
+    pub fn from_uuid(id: Uuid) -> Result<Self, AdmittingDomainError> {
+        if id.is_nil() {
+            return Err(AdmittingDomainError::InvalidTenantContext);
+        }
+        Ok(Self(id))
+    }
 }
 
 /// Medical Record Number (MRN#) scoped to a tenant.
@@ -177,9 +185,10 @@ pub struct PatientChartSummary {
 }
 
 /// Framework-agnostic repository contract for patient admitting persistence.
+#[async_trait::async_trait]
 pub trait PatientAdmittingRepository: Send + Sync {
     /// Looks up a patient chart strictly within the caller's tenant boundary.
-    fn find_summary_by_mrn(
+    async fn find_summary_by_mrn(
         &self,
         tenant_id: TenantId,
         mrn: &Mrn,

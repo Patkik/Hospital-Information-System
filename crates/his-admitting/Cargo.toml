@@ -18,8 +18,10 @@ his-core = { path = "../his-core" }
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
