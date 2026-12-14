@@ -3,7 +3,7 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -12,10 +12,14 @@ use chrono::NaiveDate;
 use his_admin::domain::RolloutState;
 use his_core::domain::philhealth::{PhilHealthPen, PhilHealthPin};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
-use crate::domain::{
-    AdmittingDomainError, EcewsEligibilityRequest, EcewsEligibilityResult, Mrn, TenantId,
-    ThreePlusOneVerification, evaluate_ecews_staged_mock,
+use crate::{
+    domain::{
+        AdmittingDomainError, EcewsEligibilityRequest, EcewsEligibilityResult, Mrn,
+        PatientAdmittingRepository, TenantId, ThreePlusOneVerification, evaluate_ecews_staged_mock,
+    },
+    infrastructure::pg_repo::PgPatientAdmittingRepository,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -142,23 +146,30 @@ struct EcewsRequestPayload {
     employer_pen: Option<String>,
 }
 
-/// Builds the nested Axum 0.8 router for `his-admitting` (`/api/v1/admitting/...`).
+/// Builds the nested Axum 0.8 router for `his-admitting` without a live database pool.
 pub fn router() -> Router {
+    router_with_pool(None)
+}
+
+/// Builds the nested Axum 0.8 router for `his-admitting` with optional `TenantTx` PostgreSQL pool.
+pub fn router_with_pool(pool: Option<PgPool>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/patients/{id}", get(get_patient_by_mrn))
         .route("/patients/{id}/verify", post(verify_patient_3plus1))
         .route("/patients/{id}/philhealth/ecews", post(check_ecews_staged))
+        .with_state(pool)
 }
 
 async fn health() -> Json<ModuleHealth> {
     Json(ModuleHealth {
         module: "his-admitting",
-        status: "ready_for_scaffolding",
+        status: "ready",
     })
 }
 
 async fn get_patient_by_mrn(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<PatientLookupPreview>, AppError> {
@@ -170,11 +181,26 @@ async fn get_patient_by_mrn(
         .context("failed to extract fail-closed tenant context for admitting lookup")?;
     let mrn = Mrn::parse(&id).context("failed to validate patient MRN path parameter")?;
 
+    let scaffold_status = if let Some(pg_pool) = pool {
+        let found = PgPatientAdmittingRepository::new(pg_pool)
+            .find_summary_by_mrn(tenant_id, &mrn)
+            .await
+            .context("failed to query admitting patient chart via TenantTx")?;
+        if found.is_none() {
+            return Err(anyhow::Error::new(AdmittingDomainError::ChartNotFound)
+                .context("patient MRN absent in tenant boundary")
+                .into());
+        }
+        "postgres_verified"
+    } else {
+        "skeleton_verified"
+    };
+
     Ok(Json(PatientLookupPreview {
         module: "his-admitting",
         tenant_id,
         mrn,
-        scaffold_status: "skeleton_verified",
+        scaffold_status,
     }))
 }
 

@@ -1,9 +1,14 @@
 //! Epic-aligned FHIR R4 (US Core v6.1.0+), CDS Hooks, Bulk `$export`, and FHIRcast handlers.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -13,23 +18,37 @@ use serde::{Deserialize, Serialize};
 use crate::{
     domain::{
         BulkExportRequest, CdsHooksCard, CdsHooksRequest, CdsHooksSuggestion, FhirBundle,
-        FhirCastNotification, InteropDomainError, TenantId, diff_granted_scopes,
-        is_supported_fhir_resource,
+        FhirCastNotification, InteropDomainError, TenantId, is_supported_fhir_resource,
+        smart_scope_allows,
     },
     web::{AppError, TENANT_HEADER},
 };
 
 const SMART_SCOPE_HEADER: &str = "x-smart-scope";
 
+#[derive(Clone, Default)]
+struct FhirRouterState {
+    export_jobs: Arc<RwLock<HashMap<String, BulkExportStarted>>>,
+    fhircast_latest: Arc<RwLock<HashMap<String, FhirCastNotification>>>,
+    fhircast_history: Arc<RwLock<Vec<FhirCastNotification>>>,
+}
+
 /// Mounts typed FHIR R4, CDS Hooks, Bulk `$export`, and FHIRcast routes onto `his-interop`.
 pub fn fhir_router() -> Router {
+    let state = FhirRouterState::default();
     Router::new()
         .route("/fhir/Group/{id}/$export", get(bulk_export_group))
-        .route("/fhir/{resource_type}", get(search_fhir_resources))
+        .route("/fhir/$export-poll/{job_id}", get(poll_bulk_export))
+        .route(
+            "/fhir/{resource_type}",
+            get(search_fhir_resources).post(create_fhir_resource),
+        )
         .route("/fhir/{resource_type}/{id}", get(read_fhir_resource))
         .route("/cds-services", get(cds_services_discovery))
         .route("/cds-services/{hook_id}", post(cds_service_invoke))
         .route("/fhircast/hub", post(fhircast_publish))
+        .route("/fhircast/hub/{topic}", get(fhircast_topic_state))
+        .with_state(state)
 }
 
 fn require_tenant(headers: &HeaderMap) -> Result<TenantId, AppError> {
@@ -58,20 +77,64 @@ fn validate_logical_id(id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn enforce_optional_scope(headers: &HeaderMap, required_scope: &str) -> Result<(), AppError> {
+fn enforce_smart_scope(
+    headers: &HeaderMap,
+    resource_type: &str,
+    interaction: char,
+    filter_query: Option<&str>,
+) -> Result<(), AppError> {
     let Some(raw) = headers
         .get(SMART_SCOPE_HEADER)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
     else {
-        return Ok(());
+        return Err(anyhow::Error::new(InteropDomainError::SmartScopeDenied)
+            .context("SMART v2.2.0 x-smart-scope header is required")
+            .into());
     };
-    let diff = diff_granted_scopes(&[required_scope], raw);
-    if !diff.downscoped_omitted.is_empty() {
+    if !smart_scope_allows(raw, resource_type, interaction, filter_query) {
         return Err(anyhow::Error::new(InteropDomainError::SmartScopeDenied)
             .context("SMART v2.2.0 granted scopes omit requested resource interaction")
             .into());
     }
     Ok(())
+}
+
+fn us_core_profile_for(resource_type: &str, category: Option<&str>) -> &'static str {
+    match resource_type {
+        "Patient" => "http://hl7.org/fhir/us/core/StructureDefinition/us-core-patient",
+        "Encounter" => "http://hl7.org/fhir/us/core/StructureDefinition/us-core-encounter",
+        "Condition" => {
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-condition-problems-health-concerns"
+        }
+        "Observation" => match category {
+            Some("vital-signs") => {
+                "http://hl7.org/fhir/us/core/StructureDefinition/us-core-vital-signs"
+            }
+            _ => {
+                "http://hl7.org/fhir/us/core/StructureDefinition/us-core-observation-clinical-result"
+            }
+        },
+        "MedicationRequest" => {
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-medicationrequest"
+        }
+        "MedicationAdministration" => {
+            "http://hl7.org/fhir/R4/StructureDefinition/MedicationAdministration"
+        }
+        "AllergyIntolerance" => {
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-allergyintolerance"
+        }
+        "DiagnosticReport" => {
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-diagnosticreport-lab"
+        }
+        "DocumentReference" => {
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-documentreference"
+        }
+        "Specimen" => "http://hl7.org/fhir/us/core/StructureDefinition/us-core-specimen",
+        "Device" => "http://hl7.org/fhir/us/core/StructureDefinition/us-core-implantable-device",
+        _ => "http://hl7.org/fhir/R4/StructureDefinition/DomainResource",
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,20 +157,17 @@ async fn search_fhir_resources(
         );
     }
 
-    let required = if let Some(ref cat) = query.category {
-        format!("patient/{resource_type}.rs?category={cat}")
-    } else {
-        format!("patient/{resource_type}.rs")
-    };
-    enforce_optional_scope(&headers, &required)?;
+    let filter = query.category.as_ref().map(|cat| format!("category={cat}"));
+    enforce_smart_scope(&headers, &resource_type, 's', filter.as_deref())?;
+    let profile = us_core_profile_for(&resource_type, query.category.as_deref());
 
     let sample_entry = serde_json::json!({
         "resource": {
             "resourceType": resource_type,
             "id": format!("sample-{}", resource_type.to_lowercase()),
             "meta": {
-                "profile": ["http://hl7.org/fhir/us/core/StructureDefinition/us-core-patient"],
-                "tag": [{"code": format!("tenant:{tenant_id:?}")}]
+                "profile": [profile],
+                "tag": [{"code": format!("tenant:{tenant_id}")}]
             },
             "category": query.category,
             "subject": query.patient.map(|p| serde_json::json!({"reference": format!("Patient/{p}")})),
@@ -129,11 +189,50 @@ async fn search_fhir_resources(
     Ok(resp)
 }
 
+async fn create_fhir_resource(
+    headers: HeaderMap,
+    Path(resource_type): Path<String>,
+    Json(mut payload): Json<serde_json::Value>,
+) -> Result<Response, AppError> {
+    let tenant_id = require_tenant(&headers)?;
+    if !is_supported_fhir_resource(&resource_type) {
+        return Err(
+            anyhow::Error::new(InteropDomainError::UnsupportedFhirResource)
+                .context("requested FHIR resource type is not supported")
+                .into(),
+        );
+    }
+    enforce_smart_scope(&headers, &resource_type, 'c', None)?;
+
+    let created_id = uuid::Uuid::new_v4().to_string();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "resourceType".to_owned(),
+            serde_json::Value::String(resource_type.clone()),
+        );
+        obj.insert("id".to_owned(), serde_json::Value::String(created_id));
+        obj.insert(
+            "meta".to_owned(),
+            serde_json::json!({
+                "profile": [us_core_profile_for(&resource_type, None)],
+                "tag": [{"code": format!("tenant:{tenant_id}")}]
+            }),
+        );
+    }
+
+    let mut resp = (StatusCode::CREATED, Json(payload)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/fhir+json"),
+    );
+    Ok(resp)
+}
+
 async fn read_fhir_resource(
     headers: HeaderMap,
     Path((resource_type, id)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
-    let _tenant_id = require_tenant(&headers)?;
+    let tenant_id = require_tenant(&headers)?;
     if !is_supported_fhir_resource(&resource_type) {
         return Err(
             anyhow::Error::new(InteropDomainError::UnsupportedFhirResource)
@@ -142,11 +241,15 @@ async fn read_fhir_resource(
         );
     }
     validate_logical_id(&id)?;
-    enforce_optional_scope(&headers, &format!("patient/{resource_type}.rs"))?;
+    enforce_smart_scope(&headers, &resource_type, 'r', None)?;
 
     let payload = serde_json::json!({
         "resourceType": resource_type,
         "id": id,
+        "meta": {
+            "profile": [us_core_profile_for(&resource_type, None)],
+            "tag": [{"code": format!("tenant:{tenant_id}")}]
+        },
         "careEverywhereFiltered": resource_type == "DocumentReference",
         "status": "active",
     });
@@ -171,6 +274,12 @@ struct CdsServiceDescriptor {
 struct CdsDiscoveryDocument {
     services: Vec<CdsServiceDescriptor>,
 }
+
+const CDS_SERVICES: &[(&str, &str)] = &[
+    ("his-sepsis-patient-view", "patient-view"),
+    ("his-med-order-select", "order-select"),
+    ("his-epcs-order-sign", "order-sign"),
+];
 
 async fn cds_services_discovery(
     headers: HeaderMap,
@@ -209,12 +318,15 @@ async fn cds_service_invoke(
     headers: HeaderMap,
     Path(hook_id): Path<String>,
     Json(req): Json<CdsHooksRequest>,
-) -> Result<Json<CdsHookResponse>, AppError> {
+) -> Result<Response, AppError> {
     let _tenant_id = require_tenant(&headers)?;
-    if req.hook_instance.trim().is_empty() {
+    let Some((_, expected_hook)) = CDS_SERVICES.iter().find(|(id, _)| *id == hook_id) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    if req.hook_instance.trim().is_empty() || req.hook.trim() != *expected_hook {
         return Err(
             anyhow::Error::new(InteropDomainError::InvalidFhirResourceId)
-                .context("CDS Hooks hookInstance is required")
+                .context("CDS Hooks hook name and non-empty hookInstance must match service")
                 .into(),
         );
     }
@@ -233,10 +345,11 @@ async fn cds_service_invoke(
             indicator: "warning",
             suggestions: vec![suggestion],
         }],
-    }))
+    })
+    .into_response())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct BulkExportStarted {
     job_id: String,
     group_id: String,
@@ -245,10 +358,12 @@ struct BulkExportStarted {
 }
 
 async fn bulk_export_group(
+    State(state): State<FhirRouterState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
     let _tenant_id = require_tenant(&headers)?;
+    validate_logical_id(&id)?;
     let prefer = headers
         .get("prefer")
         .and_then(|v| v.to_str().ok())
@@ -263,22 +378,49 @@ async fn bulk_export_group(
 
     let export_req = BulkExportRequest::new(id).context("invalid Bulk $export Group ID")?;
     let job_id = uuid::Uuid::new_v4().to_string();
-    let content_loc = format!("/api/v1/interop/fhir/$export-poll/{job_id}");
+    let job = BulkExportStarted {
+        job_id: job_id.clone(),
+        group_id: export_req.group_id,
+        output_format: export_req.output_format,
+        status: "in-progress",
+    };
+    if let Ok(mut guard) = state.export_jobs.write() {
+        guard.insert(job_id.clone(), job.clone());
+    }
 
-    let mut resp = (
-        StatusCode::ACCEPTED,
-        Json(BulkExportStarted {
-            job_id,
-            group_id: export_req.group_id,
-            output_format: export_req.output_format,
-            status: "in-progress",
-        }),
-    )
-        .into_response();
+    let content_loc = format!("/api/v1/interop/fhir/$export-poll/{job_id}");
+    let mut resp = (StatusCode::ACCEPTED, Json(job)).into_response();
     if let Ok(val) = HeaderValue::from_str(&content_loc) {
         resp.headers_mut().insert(header::CONTENT_LOCATION, val);
     }
     Ok(resp)
+}
+
+async fn poll_bulk_export(
+    State(state): State<FhirRouterState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, AppError> {
+    let _tenant_id = require_tenant(&headers)?;
+    validate_logical_id(&job_id)?;
+    let job = state
+        .export_jobs
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&job_id).cloned());
+    let Some(job) = job else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    Ok(Json(serde_json::json!({
+        "job_id": job.job_id,
+        "group_id": job.group_id,
+        "requiresAccessToken": true,
+        "output": [
+            {"type": "Patient", "url": format!("/api/v1/interop/fhir/Patient?group={}", job.group_id)},
+            {"type": "Observation", "url": format!("/api/v1/interop/fhir/Observation?group={}", job.group_id)}
+        ]
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Serialize)]
@@ -289,17 +431,44 @@ struct FhirCastPublishAck {
 }
 
 async fn fhircast_publish(
+    State(state): State<FhirRouterState>,
     headers: HeaderMap,
     Json(notification): Json<FhirCastNotification>,
 ) -> Result<Json<FhirCastPublishAck>, AppError> {
     let _tenant_id = require_tenant(&headers)?;
+    validate_logical_id(&notification.topic)?;
     validate_logical_id(&notification.context_resource_id)?;
+
+    if let Ok(mut guard) = state.fhircast_latest.write() {
+        guard.insert(notification.topic.clone(), notification.clone());
+    }
+    if let Ok(mut hist) = state.fhircast_history.write() {
+        hist.push(notification.clone());
+    }
 
     Ok(Json(FhirCastPublishAck {
         accepted: true,
         topic: notification.topic,
         context_resource_id: notification.context_resource_id,
     }))
+}
+
+async fn fhircast_topic_state(
+    State(state): State<FhirRouterState>,
+    headers: HeaderMap,
+    Path(topic): Path<String>,
+) -> Result<Response, AppError> {
+    let _tenant_id = require_tenant(&headers)?;
+    validate_logical_id(&topic)?;
+    let current = state
+        .fhircast_latest
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&topic).cloned());
+    match current {
+        Some(ev) => Ok(Json(ev).into_response()),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +593,7 @@ mod tests {
         assert_eq!(missing_prefer.status(), StatusCode::BAD_REQUEST);
 
         let accepted = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/fhir/Group/ward-1/$export")
@@ -435,6 +605,125 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-        assert!(accepted.headers().contains_key(header::CONTENT_LOCATION));
+        let loc = accepted
+            .headers()
+            .get(header::CONTENT_LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("Content-Location header")
+            .to_owned();
+        let poll_uri = loc.strip_prefix("/api/v1/interop").unwrap_or(&loc);
+        let polled = app
+            .oneshot(
+                Request::builder()
+                    .uri(poll_uri)
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(polled.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn fhir_semantic_scopes_create_cds_validation_and_fhircast_work() {
+        let app = router();
+
+        let no_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/fhir/Observation?category=vital-signs")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(no_scope.status(), StatusCode::FORBIDDEN);
+
+        let wildcard_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/fhir/Observation?category=vital-signs")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .header("x-smart-scope", "patient/*.rs")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wildcard_scope.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(wildcard_scope.into_body(), 8192)
+            .await
+            .expect("bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let profile = parsed["entry"][0]["resource"]["meta"]["profile"][0]
+            .as_str()
+            .unwrap_or_default();
+        assert!(profile.contains("observation") || profile.contains("vital-signs"));
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/fhir/Observation")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .header("x-smart-scope", "patient/Observation.cruds")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"8867-4","value":72}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let unknown_hook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/cds-services/unknown-hook")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"hook":"patient-view","hookInstance":"i1","context":{}}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unknown_hook.status(), StatusCode::NOT_FOUND);
+
+        let pub_cast = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/fhircast/hub")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"topic":"nurse-station-1","event":"PatientOpen","context_resource_id":"pt-101"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(pub_cast.status(), StatusCode::OK);
+
+        let get_cast = app
+            .oneshot(
+                Request::builder()
+                    .uri("/fhircast/hub/nurse-station-1")
+                    .header("x-tenant-id", "11111111-1111-4111-8111-111111111111")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(get_cast.status(), StatusCode::OK);
     }
 }

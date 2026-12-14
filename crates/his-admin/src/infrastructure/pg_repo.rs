@@ -35,6 +35,63 @@ impl PgFeatureFlagRepository {
         let module = ModuleKey::parse(module_key)?;
         self.find_rollout(tenant, &module).await
     }
+
+    /// Reads current rollout state and persists transition + immutable audit row inside `TenantTx`.
+    pub async fn persist_rollout_transition(
+        &self,
+        tenant: TenantId,
+        module: &ModuleKey,
+        target: RolloutState,
+        actor: &str,
+    ) -> Result<RolloutState, AdminDomainError> {
+        let mut tx = TenantTx::begin(&self.pool, tenant.as_uuid())
+            .await
+            .map_err(map_tx_err)?;
+        let current = resolve_module_state(&mut tx, module.as_str())
+            .await
+            .map_err(map_tx_err)?
+            .map(|row| RolloutState::parse(&row.rollout_state))
+            .transpose()?
+            .unwrap_or(RolloutState::StagedMock);
+        let is_enabled = !matches!(target, RolloutState::StagedMock);
+
+        sqlx::query(
+            "INSERT INTO public.tenant_feature_flags
+                (tenant_id, module_key, is_enabled, rollout_state, updated_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, module_key)
+             DO UPDATE SET
+                is_enabled = EXCLUDED.is_enabled,
+                rollout_state = EXCLUDED.rollout_state,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = now()",
+        )
+        .bind(tenant.as_uuid())
+        .bind(module.as_str())
+        .bind(is_enabled)
+        .bind(target.as_str())
+        .bind(actor)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|_| AdminDomainError::PersistenceUnavailable)?;
+
+        sqlx::query(
+            "INSERT INTO public.admin_feature_flag_audit
+                (tenant_id, module_key, from_state, to_state, actor)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(module.as_str())
+        .bind(current.as_str())
+        .bind(target.as_str())
+        .bind(actor)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|_| AdminDomainError::PersistenceUnavailable)?;
+
+        tx.commit().await.map_err(map_tx_err)?;
+        Ok(current)
+    }
 }
 
 #[async_trait::async_trait]

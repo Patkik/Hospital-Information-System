@@ -363,6 +363,10 @@ pub enum OrdersMarDomainError {
     InvalidDrugCost,
     #[error("drug cost rollup arithmetic overflow")]
     DrugCostOverflow,
+    #[error("MAR administration requires a non-nil idempotency key")]
+    InvalidIdempotencyKey,
+    #[error("idempotency key already used for a different MAR order or encounter")]
+    IdempotencyConflict,
     #[error("orders/MAR persistence unavailable")]
     PersistenceUnavailable,
 }

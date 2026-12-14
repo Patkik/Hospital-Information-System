@@ -3,17 +3,21 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
-use crate::domain::{
-    AdminDomainError, FeatureFlagAuditRecord, ModuleKey, PHILHEALTH_MODULES, RolloutState,
-    RolloutTransitionRequest, TenantId, authorize_transition,
+use crate::{
+    domain::{
+        AdminDomainError, FeatureFlagAuditRecord, FeatureFlagRepository, ModuleKey,
+        PHILHEALTH_MODULES, RolloutState, RolloutTransitionRequest, TenantId, authorize_transition,
+    },
+    infrastructure::pg_repo::PgFeatureFlagRepository,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -123,22 +127,29 @@ struct TransitionPayload {
     target_state: String,
 }
 
-/// Builds the nested Axum 0.8 router for `his-admin` (`/api/v1/admin/...`).
+/// Builds the nested Axum 0.8 router for `his-admin` without a live database pool.
 pub fn router() -> Router {
+    router_with_pool(None)
+}
+
+/// Builds the nested Axum 0.8 router for `his-admin` with optional `TenantTx` PostgreSQL pool.
+pub fn router_with_pool(pool: Option<PgPool>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/modules/{module_key}", get(get_module_rollout))
         .route("/modules/{module_key}/rollout", post(transition_rollout))
+        .with_state(pool)
 }
 
 async fn health() -> Json<ModuleHealth> {
     Json(ModuleHealth {
         module: "his-admin",
-        status: "ready_for_scaffolding",
+        status: "ready",
     })
 }
 
 async fn get_module_rollout(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(module_key): Path<String>,
 ) -> Result<Json<ModuleRolloutView>, AppError> {
@@ -157,14 +168,25 @@ async fn get_module_rollout(
             .into());
     }
 
+    let rollout_state = if let Some(pg_pool) = pool {
+        PgFeatureFlagRepository::new(pg_pool)
+            .find_rollout(tenant_id, &parsed_key)
+            .await
+            .context("failed to query tenant_feature_flags via TenantTx")?
+            .unwrap_or(RolloutState::StagedMock)
+    } else {
+        RolloutState::StagedMock
+    };
+
     Ok(Json(ModuleRolloutView {
         module_key: parsed_key.as_str().to_owned(),
-        rollout_state: RolloutState::StagedMock.as_str(),
+        rollout_state: rollout_state.as_str(),
         tenant_id,
     }))
 }
 
 async fn transition_rollout(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(module_key): Path<String>,
     Json(payload): Json<TransitionPayload>,
@@ -195,18 +217,37 @@ async fn transition_rollout(
         .unwrap_or_default()
         .to_owned();
 
+    let (from_state, pg_repo) = if let Some(pg_pool) = pool {
+        let repo = PgFeatureFlagRepository::new(pg_pool);
+        let current = repo
+            .find_rollout(tenant_id, &parsed_key)
+            .await
+            .context("failed to query current feature flag rollout state")?
+            .unwrap_or(RolloutState::StagedMock);
+        (current, Some(repo))
+    } else {
+        (RolloutState::StagedMock, None)
+    };
+
     let audit = authorize_transition(
         RolloutTransitionRequest {
             tenant_id,
-            module_key: parsed_key,
-            from_state: RolloutState::StagedMock,
+            module_key: parsed_key.clone(),
+            from_state,
             target_state,
-            actor_id,
+            actor_id: actor_id.clone(),
             is_sys_admin_authorized,
         },
         Utc::now(),
     )
     .context("rollout transition authorization failed")?;
+
+    if let Some(repo) = pg_repo {
+        let _ = repo
+            .persist_rollout_transition(tenant_id, &parsed_key, target_state, actor_id.trim())
+            .await
+            .context("failed to persist tenant feature flag rollout transition")?;
+    }
 
     Ok(Json(audit))
 }

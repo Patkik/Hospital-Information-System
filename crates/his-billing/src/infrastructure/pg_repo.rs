@@ -38,6 +38,36 @@ impl PgBillingAccountRepository {
         let account = BillingAccountId::parse(&account_id.to_string())?;
         self.account_exists(tenant, account).await
     }
+
+    /// Persists validated CPT + ICD-10-CM diagnosis pointer links inside `TenantTx`.
+    pub async fn persist_diagnosis_pointer_links(
+        &self,
+        tenant_id: TenantId,
+        account_id: BillingAccountId,
+        cpt_code: &str,
+        modifier_2digit: Option<&str>,
+        icd10_codes: &[String],
+    ) -> Result<Uuid, BillingDomainError> {
+        let mut tx = TenantTx::begin(&self.pool, tenant_id.as_uuid())
+            .await
+            .map_err(map_tx_err)?;
+        let link_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.diagnosis_pointer_links
+                (tenant_id, billing_account_id, cpt_code, modifier_2digit, icd10_codes)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING link_id",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(account_id.as_uuid())
+        .bind(cpt_code)
+        .bind(modifier_2digit)
+        .bind(icd10_codes)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|_| BillingDomainError::PersistenceUnavailable)?;
+        tx.commit().await.map_err(map_tx_err)?;
+        Ok(link_id)
+    }
 }
 
 #[async_trait::async_trait]

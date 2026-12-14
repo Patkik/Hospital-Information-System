@@ -5,7 +5,9 @@ use his_core::infrastructure::tenant_tx::{TenantTx, TenantTxError};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::domain::{ChartingDomainError, ShiftWindow, TenantId, WardId, WardShiftRepository};
+use crate::domain::{
+    AuditedNursingHandoff, ChartingDomainError, ShiftWindow, TenantId, WardId, WardShiftRepository,
+};
 
 fn map_tx_err(err: TenantTxError) -> ChartingDomainError {
     match err {
@@ -41,6 +43,40 @@ impl PgWardShiftRepository {
         let tenant = TenantId::from_uuid(tenant_id)?;
         let ward = WardId::parse(ward_slug)?;
         self.find_active_shift(tenant, &ward).await
+    }
+
+    /// Persists an audited 8h/12h nursing handoff record inside a `TenantTx`.
+    pub async fn persist_nursing_handoff(
+        &self,
+        tenant_id: TenantId,
+        encounter_id: Uuid,
+        author_id: Uuid,
+        handoff: &AuditedNursingHandoff,
+    ) -> Result<Uuid, ChartingDomainError> {
+        if handoff.shift_hours != 8 && handoff.shift_hours != 12 {
+            return Err(ChartingDomainError::InvalidShiftHours);
+        }
+        let summary_json =
+            serde_json::to_value(handoff).map_err(|_| ChartingDomainError::IncompleteCf4Summary)?;
+        let mut tx = TenantTx::begin(&self.pool, tenant_id.as_uuid())
+            .await
+            .map_err(map_tx_err)?;
+        let handoff_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.nursing_handoffs
+                (tenant_id, encounter_id, author_id, shift_hours, summary_json)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING handoff_id",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(encounter_id)
+        .bind(author_id)
+        .bind(i32::from(handoff.shift_hours))
+        .bind(summary_json)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|_| ChartingDomainError::PersistenceUnavailable)?;
+        tx.commit().await.map_err(map_tx_err)?;
+        Ok(handoff_id)
     }
 }
 

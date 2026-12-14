@@ -4,7 +4,10 @@ use his_core::infrastructure::tenant_tx::{TenantTx, TenantTxError};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::{OrderId, OrdersMarDomainError, OrdersMarRepository, TenantId};
+use crate::domain::{
+    LabSpecimenStatus, OrderDepartment, OrderId, OrdersMarDomainError, OrdersMarRepository,
+    TenantId,
+};
 
 fn map_tx_err(err: TenantTxError) -> OrdersMarDomainError {
     match err {
@@ -51,7 +54,11 @@ impl PgOrdersMarRepository {
         if tenant_id.is_nil() {
             return Err(OrdersMarDomainError::InvalidTenantContext);
         }
-        if idempotency_key.is_nil() || entry.order_id.is_nil() {
+        if idempotency_key.is_nil() {
+            return Err(OrdersMarDomainError::InvalidIdempotencyKey);
+        }
+        if entry.order_id.is_nil() || entry.encounter_id.is_nil() || entry.administered_by.is_nil()
+        {
             return Err(OrdersMarDomainError::InvalidOrderId);
         }
         if entry.unit_cost_cents < 0 {
@@ -88,17 +95,21 @@ impl PgOrdersMarRepository {
         let (mar_id, deduplicated) = if let Some(id) = inserted {
             (id, false)
         } else {
-            let existing: Uuid = sqlx::query_scalar(
-                "SELECT mar_id FROM public.mar_administrations
-                 WHERE tenant_id = $1 AND idempotency_key = $2
-                 LIMIT 1",
-            )
-            .bind(tenant_id)
-            .bind(idempotency_key)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|_| OrdersMarDomainError::PersistenceUnavailable)?;
-            (existing, true)
+            let (existing_mar_id, existing_order_id, existing_encounter_id): (Uuid, Uuid, Uuid) =
+                sqlx::query_as(
+                    "SELECT mar_id, order_id, encounter_id FROM public.mar_administrations
+                     WHERE tenant_id = $1 AND idempotency_key = $2
+                     LIMIT 1",
+                )
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(|_| OrdersMarDomainError::PersistenceUnavailable)?;
+            if existing_order_id != entry.order_id || existing_encounter_id != entry.encounter_id {
+                return Err(OrdersMarDomainError::IdempotencyConflict);
+            }
+            (existing_mar_id, true)
         };
 
         tx.commit().await.map_err(map_tx_err)?;
@@ -106,6 +117,108 @@ impl PgOrdersMarRepository {
             mar_id,
             deduplicated,
         })
+    }
+
+    /// Inserts a newly placed clinical order inside a `TenantTx`.
+    pub async fn insert_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        encounter_id: Uuid,
+        department: OrderDepartment,
+        order_form: &str,
+        ordered_by: Uuid,
+    ) -> Result<(), OrdersMarDomainError> {
+        let dept_sql = match department {
+            OrderDepartment::PharmacyAds => "PHARMACY",
+            OrderDepartment::LabBeaker => "LAB",
+            OrderDepartment::ImagingRadiant => "IMAGING",
+            OrderDepartment::Dietary => "DIETARY",
+            OrderDepartment::Nursing => "NURSING",
+        };
+        let mut tx = TenantTx::begin(&self.pool, tenant_id.as_uuid())
+            .await
+            .map_err(map_tx_err)?;
+        sqlx::query(
+            "INSERT INTO public.clinical_orders
+                (order_id, tenant_id, encounter_id, department, order_form, status, ordered_by)
+             VALUES ($1, $2, $3, $4, $5, 'ROUTED', $6)",
+        )
+        .bind(order_id)
+        .bind(tenant_id.as_uuid())
+        .bind(encounter_id)
+        .bind(dept_sql)
+        .bind(order_form)
+        .bind(ordered_by)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|_| OrdersMarDomainError::PersistenceUnavailable)?;
+        tx.commit().await.map_err(map_tx_err)?;
+        Ok(())
+    }
+
+    /// Advances lab specimen stage inside `TenantTx`, validating persisted stage rather than trusting client state.
+    pub async fn advance_specimen_stage(
+        &self,
+        tenant_id: TenantId,
+        order_id: OrderId,
+        client_current: LabSpecimenStatus,
+        next: LabSpecimenStatus,
+    ) -> Result<LabSpecimenStatus, OrdersMarDomainError> {
+        let mut tx = TenantTx::begin(&self.pool, tenant_id.as_uuid())
+            .await
+            .map_err(map_tx_err)?;
+
+        let existing_stage: Option<String> = sqlx::query_scalar(
+            "SELECT stage FROM public.specimen_tracking
+             WHERE tenant_id = $1 AND order_id = $2
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id.as_uuid())
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|_| OrdersMarDomainError::PersistenceUnavailable)?;
+
+        let current_stage = match existing_stage.as_deref() {
+            Some("ORDER_PLACED") => LabSpecimenStatus::OrderPlaced,
+            Some("SPECIMEN_COLLECTED") => {
+                if matches!(client_current, LabSpecimenStatus::StickerLabelPrinted) {
+                    LabSpecimenStatus::StickerLabelPrinted
+                } else {
+                    LabSpecimenStatus::SpecimenCollected
+                }
+            }
+            Some("LAB_PROCESSING") => LabSpecimenStatus::LabProcessing,
+            Some("RESULTED") => LabSpecimenStatus::Resulted,
+            _ => client_current,
+        };
+
+        let advanced = current_stage.advance(next)?;
+        let stage_sql = match advanced {
+            LabSpecimenStatus::OrderPlaced => "ORDER_PLACED",
+            LabSpecimenStatus::SpecimenCollected | LabSpecimenStatus::StickerLabelPrinted => {
+                "SPECIMEN_COLLECTED"
+            }
+            LabSpecimenStatus::LabProcessing => "LAB_PROCESSING",
+            LabSpecimenStatus::Resulted => "RESULTED",
+        };
+
+        sqlx::query(
+            "INSERT INTO public.specimen_tracking (tenant_id, order_id, barcode_label, stage)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id.as_uuid())
+        .bind(format!("SPEC-{}", order_id.as_uuid()))
+        .bind(stage_sql)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|_| OrdersMarDomainError::PersistenceUnavailable)?;
+
+        tx.commit().await.map_err(map_tx_err)?;
+        Ok(advanced)
     }
 }
 
@@ -176,6 +289,26 @@ mod tests {
             .await;
         assert!(matches!(
             err_nil_idem,
+            Err(OrdersMarDomainError::InvalidIdempotencyKey)
+        ));
+
+        let mut bad_enc = sample_mar_write();
+        bad_enc.encounter_id = Uuid::nil();
+        let err_nil_enc = repo
+            .record_mar_administration(Uuid::new_v4(), Uuid::new_v4(), &bad_enc)
+            .await;
+        assert!(matches!(
+            err_nil_enc,
+            Err(OrdersMarDomainError::InvalidOrderId)
+        ));
+
+        let mut bad_clin = sample_mar_write();
+        bad_clin.administered_by = Uuid::nil();
+        let err_nil_clin = repo
+            .record_mar_administration(Uuid::new_v4(), Uuid::new_v4(), &bad_clin)
+            .await;
+        assert!(matches!(
+            err_nil_clin,
             Err(OrdersMarDomainError::InvalidOrderId)
         ));
     }

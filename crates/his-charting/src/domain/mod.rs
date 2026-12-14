@@ -380,6 +380,8 @@ pub enum ChartingDomainError {
     Cf4BloodPressureRequired,
     #[error("all home medications must have Continue, Modify, or Discontinue before discharge")]
     IncompleteMedRec,
+    #[error("shift handoff hours must be 8 or 12")]
+    InvalidShiftHours,
     #[error("charting persistence unavailable")]
     PersistenceUnavailable,
 }

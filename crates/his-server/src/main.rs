@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .context("invalid HIS_BFF_BIND_ADDR socket address")?;
 
-    let _pg_pool = match std::env::var("DATABASE_URL") {
+    let pg_pool = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => {
             let pool = PgPoolOptions::new()
                 .max_connections(16)
@@ -72,7 +72,18 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let state = BffState::new(authz);
+    let mut state = BffState::new(authz).with_pg_pool(pg_pool);
+    if let Ok(raw_origins) = std::env::var("HIS_ALLOWED_ORIGINS") {
+        let parsed: Vec<String> = raw_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            state = state.with_allowed_origins(parsed);
+        }
+    }
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)

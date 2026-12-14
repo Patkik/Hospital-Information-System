@@ -3,16 +3,22 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
 
-use crate::domain::{
-    AuditedNursingHandoff, ChartingDomainError, DischargeMedRec, DischargeMedRecItem,
-    DischargeMedRecReceipt, FlowsheetMacroSubmission, ShiftTransitionIntent, TenantId, WardId,
+use crate::{
+    domain::{
+        AuditedNursingHandoff, ChartingDomainError, DischargeMedRec, DischargeMedRecItem,
+        DischargeMedRecReceipt, FlowsheetMacroSubmission, ShiftTransitionIntent, TenantId, WardId,
+        WardShiftRepository,
+    },
+    infrastructure::pg_repo::PgWardShiftRepository,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -74,6 +80,11 @@ impl IntoResponse for AppError {
                         "INCOMPLETE_MED_REC",
                         "Every home medication must be reconciled before discharge.",
                     ),
+                    ChartingDomainError::InvalidShiftHours => (
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_SHIFT_HOURS",
+                        "Shift handoff hours must be 8 or 12.",
+                    ),
                     ChartingDomainError::PersistenceUnavailable => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "PERSISTENCE_UNAVAILABLE",
@@ -105,10 +116,26 @@ struct ModuleHealth {
 }
 
 #[derive(Debug, Serialize)]
-struct WardRosterPreview {
+struct WardCapabilityFlags {
+    can_view: bool,
+    can_edit: bool,
+    can_delete: bool,
+    can_share: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct WardRosterData {
     module: &'static str,
     tenant_id: TenantId,
     ward_id: WardId,
+    scope: &'static str,
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct WardRosterEnvelope {
+    data: WardRosterData,
+    capabilities: WardCapabilityFlags,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,8 +156,13 @@ struct MacroSaveResponse {
     verified_lines: usize,
 }
 
-/// Builds the nested Axum 0.8 router for `his-charting` (`/api/v1/charting/...`).
+/// Builds the nested Axum 0.8 router for `his-charting` without a live database pool.
 pub fn router() -> Router {
+    router_with_pool(None)
+}
+
+/// Builds the nested Axum 0.8 router for `his-charting` with optional `TenantTx` PostgreSQL pool.
+pub fn router_with_pool(pool: Option<PgPool>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/wards/{id}", get(get_ward_roster))
@@ -141,19 +173,21 @@ pub fn router() -> Router {
             "/charts/{id}/discharge-medrec",
             post(finalize_discharge_medrec),
         )
+        .with_state(pool)
 }
 
 async fn health() -> Json<ModuleHealth> {
     Json(ModuleHealth {
         module: "his-charting",
-        status: "ready_for_scaffolding",
+        status: "ready",
     })
 }
 
 async fn get_ward_roster(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<WardRosterPreview>, AppError> {
+) -> Result<Json<WardRosterEnvelope>, AppError> {
     let raw_tenant = headers
         .get(TENANT_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -162,10 +196,34 @@ async fn get_ward_roster(
         TenantId::parse(raw_tenant).context("failed to extract tenant context for ward roster")?;
     let ward_id = WardId::parse(&id).context("failed to validate ward path parameter")?;
 
-    Ok(Json(WardRosterPreview {
-        module: "his-charting",
-        tenant_id,
-        ward_id,
+    let status = if let Some(pg_pool) = pool {
+        let shift = PgWardShiftRepository::new(pg_pool)
+            .find_active_shift(tenant_id, &ward_id)
+            .await
+            .context("failed to query active ward shift via TenantTx")?;
+        if shift.is_some() {
+            "ACTIVE"
+        } else {
+            "NO_ACTIVE_SHIFT"
+        }
+    } else {
+        "ACTIVE"
+    };
+
+    Ok(Json(WardRosterEnvelope {
+        data: WardRosterData {
+            module: "his-charting",
+            tenant_id,
+            ward_id,
+            scope: "FULL_WARD",
+            status,
+        },
+        capabilities: WardCapabilityFlags {
+            can_view: true,
+            can_edit: false,
+            can_delete: false,
+            can_share: false,
+        },
     }))
 }
 
@@ -220,6 +278,7 @@ struct HandoffCommitResponse {
 }
 
 async fn commit_nursing_handoff(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<AuditedNursingHandoff>,
@@ -228,8 +287,26 @@ async fn commit_nursing_handoff(
         .get(TENANT_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let _tenant_id = TenantId::parse(raw_tenant)
+    let tenant_id = TenantId::parse(raw_tenant)
         .context("failed to extract tenant context for nursing handoff")?;
+    if payload.shift_hours != 8 && payload.shift_hours != 12 {
+        return Err(anyhow::Error::new(ChartingDomainError::InvalidShiftHours)
+            .context("invalid shift_hours for nursing handoff")
+            .into());
+    }
+
+    if let Some(pg_pool) = pool {
+        let encounter_id = Uuid::parse_str(id.trim()).unwrap_or_else(|_| Uuid::new_v4());
+        let author_id = headers
+            .get("x-his-subject")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            .unwrap_or_else(Uuid::new_v4);
+        PgWardShiftRepository::new(pg_pool)
+            .persist_nursing_handoff(tenant_id, encounter_id, author_id, &payload)
+            .await
+            .context("failed to persist nursing handoff via TenantTx")?;
+    }
 
     Ok(Json(HandoffCommitResponse {
         chart_id: id,
@@ -347,5 +424,43 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn ward_roster_returns_capability_envelope_and_handoff_validates_shift_hours() {
+        let ward_resp = router()
+            .oneshot(
+                Request::builder()
+                    .uri("/wards/icu-1")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ward_resp.status(), StatusCode::OK);
+        let ward_bytes = axum::body::to_bytes(ward_resp.into_body(), 4096)
+            .await
+            .expect("bytes");
+        let ward_json: serde_json::Value = serde_json::from_slice(&ward_bytes).expect("json");
+        assert_eq!(ward_json["data"]["ward_id"], "icu-1");
+        assert_eq!(ward_json["data"]["scope"], "FULL_WARD");
+        assert_eq!(ward_json["capabilities"]["can_view"], true);
+
+        let bad_handoff = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/charts/mrn-1001/handoff")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"shift_hours":99,"latest_vitals_summary":"stable","active_labs_summary":"wbc 8","ongoing_iv_infusions":[],"care_plan_goals":"ambulate"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(bad_handoff.status(), StatusCode::BAD_REQUEST);
     }
 }

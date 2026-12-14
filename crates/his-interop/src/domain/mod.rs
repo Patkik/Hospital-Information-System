@@ -41,6 +41,12 @@ impl TenantId {
     }
 }
 
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Supported HL7 v2 real-time messaging families (`ADT`, `ORM^O01`, `ORU^R01`, `MDM^T02`, `DFT`, `ZPM`, `SSU^U03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Hl7V2MessageFamily {
@@ -356,6 +362,36 @@ impl SmartScope {
             filter_query,
         })
     }
+}
+
+/// Semantic SMART v2.2.0 scope matcher supporting `*` wildcards, `.cruds` subsets, and optional query filters.
+#[must_use]
+pub fn smart_scope_allows(
+    granted_raw: &str,
+    resource_type: &str,
+    required_interaction: char,
+    required_filter: Option<&str>,
+) -> bool {
+    let trimmed = granted_raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for token in trimmed.split_whitespace() {
+        let Ok(scope) = SmartScope::parse(token) else {
+            continue;
+        };
+        let resource_matches = scope.resource == "*" || scope.resource == resource_type;
+        let interaction_matches = scope.interactions.contains(required_interaction);
+        let filter_matches = match (&scope.filter_query, required_filter) {
+            (None, _) => true,
+            (Some(scope_q), Some(req_q)) => scope_q == req_q,
+            (Some(_), None) => false,
+        };
+        if resource_matches && interaction_matches && filter_matches {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_strict_cruds_order(perms: &str) -> bool {

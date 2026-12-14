@@ -3,7 +3,7 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -11,11 +11,15 @@ use axum::{
 use chrono::NaiveDate;
 use his_admin::domain::RolloutState;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
-use crate::domain::{
-    BillingAccountId, BillingDomainError, CaseRateBenefit, CaseRateCodeSystem, CaseRateRank,
-    FilingSlaStatus, MoneyCents, TenantId, evaluate_philhealth_60_day_sla,
-    validate_diagnosis_pointer_links,
+use crate::{
+    domain::{
+        BillingAccountId, BillingAccountRepository, BillingDomainError, CaseRateBenefit,
+        CaseRateCodeSystem, CaseRateRank, FilingSlaStatus, MoneyCents, TenantId,
+        evaluate_philhealth_60_day_sla, validate_diagnosis_pointer_links,
+    },
+    infrastructure::pg_repo::PgBillingAccountRepository,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -132,8 +136,13 @@ struct PhilHealthCaseRatesPreview {
     filing_sla: FilingSlaStatus,
 }
 
-/// Builds the nested Axum 0.8 router for `his-billing` (`/api/v1/billing/...`).
+/// Builds the nested Axum 0.8 router for `his-billing` without a live database pool.
 pub fn router() -> Router {
+    router_with_pool(None)
+}
+
+/// Builds the nested Axum 0.8 router for `his-billing` with optional `TenantTx` PostgreSQL pool.
+pub fn router_with_pool(pool: Option<PgPool>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/accounts/{id}", get(get_account_review))
@@ -145,16 +154,18 @@ pub fn router() -> Router {
             "/accounts/{id}/diagnosis-pointers",
             post(link_diagnosis_pointers),
         )
+        .with_state(pool)
 }
 
 async fn health() -> Json<ModuleHealth> {
     Json(ModuleHealth {
         module: "his-billing",
-        status: "ready_for_scaffolding",
+        status: "ready",
     })
 }
 
 async fn get_account_review(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<BillingAccountPreview>, AppError> {
@@ -166,6 +177,13 @@ async fn get_account_review(
         .context("failed to extract tenant context for billing account")?;
     let account_id =
         BillingAccountId::parse(&id).context("failed to parse billing account path parameter")?;
+
+    if let Some(pg_pool) = pool {
+        let _exists = PgBillingAccountRepository::new(pg_pool)
+            .account_exists(tenant_id, account_id)
+            .await
+            .context("failed to verify billing account existence via TenantTx")?;
+    }
 
     Ok(Json(BillingAccountPreview {
         module: "his-billing",
@@ -225,6 +243,7 @@ struct DiagnosisPointerLinkResponse {
 }
 
 async fn link_diagnosis_pointers(
+    State(pool): State<Option<PgPool>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<DiagnosisPointerLinkRequest>,
@@ -233,7 +252,7 @@ async fn link_diagnosis_pointers(
         .get(TENANT_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let _tenant_id = TenantId::parse(raw_tenant)
+    let tenant_id = TenantId::parse(raw_tenant)
         .context("failed to extract tenant context for diagnosis pointer link")?;
     let account_id =
         BillingAccountId::parse(&id).context("failed to parse billing account path parameter")?;
@@ -244,6 +263,19 @@ async fn link_diagnosis_pointers(
         &payload.icd10_pointers,
     )
     .context("diagnosis pointer link validation failed")?;
+
+    if let Some(pg_pool) = pool {
+        PgBillingAccountRepository::new(pg_pool)
+            .persist_diagnosis_pointer_links(
+                tenant_id,
+                account_id,
+                &payload.cpt_code,
+                payload.modifier_2digit.as_deref(),
+                &payload.icd10_pointers,
+            )
+            .await
+            .context("failed to persist diagnosis pointer links via TenantTx")?;
+    }
 
     Ok(Json(DiagnosisPointerLinkResponse {
         account_id,

@@ -352,12 +352,27 @@ pub fn build_router(state: BffState) -> Router {
         .route("/api/v1/shifts/sign-in", post(sign_in_shift))
         .route("/api/v1/shifts/sign-out", post(sign_out_shift))
         .with_state(state.clone())
-        .nest("/api/v1/admin", his_admin::web::router())
-        .nest("/api/v1/admitting", his_admitting::web::router())
-        .nest("/api/v1/charting", his_charting::web::router())
-        .nest("/api/v1/orders-mar", his_orders_mar::web::router())
+        .nest(
+            "/api/v1/admin",
+            his_admin::web::router_with_pool(state.pg_pool.clone()),
+        )
+        .nest(
+            "/api/v1/admitting",
+            his_admitting::web::router_with_pool(state.pg_pool.clone()),
+        )
+        .nest(
+            "/api/v1/charting",
+            his_charting::web::router_with_pool(state.pg_pool.clone()),
+        )
+        .nest(
+            "/api/v1/orders-mar",
+            his_orders_mar::web::router_with_pool(state.pg_pool.clone()),
+        )
         .nest("/api/v1/inventory", his_inventory::web::router())
-        .nest("/api/v1/billing", his_billing::web::router())
+        .nest(
+            "/api/v1/billing",
+            his_billing::web::router_with_pool(state.pg_pool.clone()),
+        )
         .nest("/api/v1/interop", his_interop::web::router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
