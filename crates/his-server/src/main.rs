@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let state = BffState { authz };
+    let state = BffState::new(authz);
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)

@@ -63,6 +63,15 @@ struct OpenFgaShiftConditionContext {
 #[derive(Debug, Serialize)]
 struct OpenFgaTupleWriteBucket {
     tuple_keys: Vec<OpenFgaTupleKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_duplicate: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenFgaTupleDeleteBucket {
+    tuple_keys: Vec<OpenFgaTupleKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_missing: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,7 +81,7 @@ struct OpenFgaWritePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     writes: Option<OpenFgaTupleWriteBucket>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    deletes: Option<OpenFgaTupleWriteBucket>,
+    deletes: Option<OpenFgaTupleDeleteBucket>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,6 +311,7 @@ impl AuthzClient for HttpOpenFgaClient {
                         }),
                     },
                 ],
+                on_duplicate: Some("ignore"),
             }),
             deletes: None,
         };
@@ -322,13 +332,14 @@ impl AuthzClient for HttpOpenFgaClient {
         let payload = OpenFgaWritePayload {
             authorization_model_id: self.authorization_model_id.clone(),
             writes: None,
-            deletes: Some(OpenFgaTupleWriteBucket {
+            deletes: Some(OpenFgaTupleDeleteBucket {
                 tuple_keys: vec![OpenFgaTupleKey {
                     user: subject_user_id.to_owned(),
                     relation: relation.to_owned(),
                     object: shift_obj,
                     condition: None,
                 }],
+                on_missing: Some("ignore"),
             }),
         };
         let bytes = serde_json::to_vec(&payload).map_err(|_| BffDomainError::AuthzUnavailable)?;
@@ -451,5 +462,87 @@ mod tests {
             .expect("write shift tuple");
 
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn openfga_wire_payloads_include_current_time_on_duplicate_and_on_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.contains("/write") {
+                    "{}"
+                } else {
+                    r#"{"allowed":true}"#
+                };
+                captured_srv.lock().expect("lock").push(req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let client = HttpOpenFgaClient::new(
+            OpenFgaConfig {
+                api_url: format!("http://{addr}"),
+                store_id: "01JTESTSTORE".to_owned(),
+                authorization_model_id: None,
+            },
+            Duration::from_secs(2),
+        )
+        .expect("client");
+
+        let tenant_id = TenantId::parse("11111111-1111-4111-8111-111111111111").expect("tenant");
+        let _ = client
+            .evaluate_capabilities(
+                tenant_id,
+                "user:nurse_elena",
+                &AuthzObject::parse("patient_chart", "pt-101").expect("obj"),
+                AuthzCheckOptions::higher_consistency(),
+            )
+            .await
+            .expect("caps");
+        client
+            .write_shift_tuple(
+                tenant_id,
+                "shift-ms1-0700",
+                "user:nurse_elena",
+                "clinician",
+                "2026-12-14T07:00:00Z",
+                "28800s",
+            )
+            .await
+            .expect("write");
+        client
+            .delete_shift_tuple(tenant_id, "shift-ms1-0700", "user:nurse_elena", "clinician")
+            .await
+            .expect("delete");
+        server.await.expect("server");
+
+        let reqs = captured.lock().expect("lock");
+        let check_reqs: Vec<&String> = reqs.iter().filter(|r| r.contains("/check")).collect();
+        assert_eq!(check_reqs.len(), 4);
+        assert!(check_reqs.iter().all(|r| r.contains("\"current_time\"")));
+
+        let write_req = reqs
+            .iter()
+            .find(|r| r.contains("\"writes\""))
+            .expect("write req");
+        assert!(write_req.contains("\"on_duplicate\":\"ignore\""));
+
+        let delete_req = reqs
+            .iter()
+            .find(|r| r.contains("\"deletes\""))
+            .expect("delete req");
+        assert!(delete_req.contains("\"on_missing\":\"ignore\""));
     }
 }

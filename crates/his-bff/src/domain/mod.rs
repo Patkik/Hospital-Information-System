@@ -213,7 +213,7 @@ impl AuthzCheckOptions {
         Self {
             consistency: AuthzCheckConsistency::HigherConsistency,
             contextual_tuples: Vec::new(),
-            current_time_rfc3339: None,
+            current_time_rfc3339: Some(chrono::Utc::now().to_rfc3339()),
         }
     }
 
@@ -223,7 +223,7 @@ impl AuthzCheckOptions {
         Self {
             consistency: AuthzCheckConsistency::MinimizeLatency,
             contextual_tuples: Vec::new(),
-            current_time_rfc3339: None,
+            current_time_rfc3339: Some(chrono::Utc::now().to_rfc3339()),
         }
     }
 }
@@ -335,6 +335,10 @@ pub enum BffDomainError {
     InsecureSessionPolicy,
     #[error("OpenFGA authorization service unavailable")]
     AuthzUnavailable,
+    #[error("shift duration must be 8 or 12 hours")]
+    InvalidShiftDuration,
+    #[error("forbidden by OpenFGA authorization policy")]
+    Forbidden,
 }
 
 #[cfg(test)]
