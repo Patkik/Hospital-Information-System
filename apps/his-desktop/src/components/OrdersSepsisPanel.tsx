@@ -1,4 +1,6 @@
 import { useState } from "react";
+import type { SamplePatient } from "../data/samplePatients";
+import { computeDeteriorationIndex } from "./PatientListWorkspace";
 
 export type OrderDepartment =
   | "Pharmacy"
@@ -105,7 +107,7 @@ export function evaluateSepsisOpaLocal(vitals: {
 }
 
 interface OrdersSepsisPanelProps {
-  patientMrn: string;
+  patient: SamplePatient;
   canEdit: boolean;
   onPreviewZpl: (summary: string) => void;
   zplPreview: string;
@@ -113,26 +115,50 @@ interface OrdersSepsisPanelProps {
 }
 
 export function OrdersSepsisPanel({
-  patientMrn,
+  patient,
   canEdit,
   onPreviewZpl,
   zplPreview,
   onStatusBanner,
 }: OrdersSepsisPanelProps) {
+  const latestVitals = patient.vitals7Day[patient.vitals7Day.length - 1];
+  const initialLactate =
+    patient.spotlightMetrics.find((m) => m.id === "lactate")?.latestValue ?? "1.2";
+  const initialWbc = patient.spotlightMetrics.find((m) => m.id === "wbc")?.latestValue ?? "8.4";
+
   const [deptFilter, setDeptFilter] = useState<OrderDepartment | "ALL">("ALL");
-  const [placedOrders, setPlacedOrders] = useState<PresetCatalogItem[]>([
-    PRESET_ORDER_CATALOG[2],
-    PRESET_ORDER_CATALOG[4],
-  ]);
+  const [placedOrders, setPlacedOrders] = useState<PresetCatalogItem[]>(() =>
+    patient.marOrders.map((o) => ({
+      code: o.orderId,
+      label: o.medicationTallman,
+      department: "Pharmacy",
+      dosageForm: "Inpatient",
+      routeFreq: o.doseAndRoute,
+      controlledSubstance: false,
+    })),
+  );
   const [specimenStage, setSpecimenStage] = useState<SpecimenStage>("OrderPlaced");
   const [hasDea, setHasDea] = useState(false);
   const [pushMfaOk, setPushMfaOk] = useState(true);
 
-  const [lactate, setLactate] = useState(2.4);
-  const [tempC, setTempC] = useState(38.4);
-  const [hrBpm, setHrBpm] = useState(106);
-  const [sbpMmhg, setSbpMmhg] = useState(88);
-  const [wbcCount, setWbcCount] = useState(14.2);
+  const [lactateStr, setLactateStr] = useState(initialLactate);
+  const [tempCStr, setTempCStr] = useState(
+    latestVitals ? latestVitals.tempC.toFixed(1) : "36.8",
+  );
+  const [hrBpmStr, setHrBpmStr] = useState(latestVitals ? String(latestVitals.hr) : "80");
+  const [sbpMmhgStr, setSbpMmhgStr] = useState(latestVitals ? String(latestVitals.sbp) : "120");
+  const [wbcCountStr, setWbcCountStr] = useState(initialWbc);
+
+  const numOr = (raw: string, fallback: number) => {
+    const parsed = Number(raw);
+    return raw.trim() !== "" && Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const lactate = numOr(lactateStr, 0);
+  const tempC = numOr(tempCStr, 36.8);
+  const hrBpm = numOr(hrBpmStr, 80);
+  const sbpMmhg = numOr(sbpMmhgStr, 120);
+  const wbcCount = numOr(wbcCountStr, 7.5);
+  const spo2Pct = latestVitals?.spo2 ?? 97;
 
   const sepsisEval = evaluateSepsisOpaLocal({
     lactateMmol: lactate,
@@ -141,6 +167,7 @@ export function OrdersSepsisPanel({
     sbpMmhg,
     wbcCount,
   });
+  const diEval = computeDeteriorationIndex({ hrBpm, sbpMmhg, spo2Pct, tempC });
 
   const visibleCatalog =
     deptFilter === "ALL"
@@ -159,7 +186,7 @@ export function OrdersSepsisPanel({
         `EPCS routed ${item.label} to Attending InBasket: Second Sign Needed (no DEA).`,
       );
     } else {
-      onStatusBanner(`Routed preset order ${item.label} to ${item.department} for ${patientMrn}.`);
+      onStatusBanner(`Routed preset order ${item.label} to ${item.department} for ${patient.mrn}.`);
     }
   };
 
@@ -191,9 +218,22 @@ export function OrdersSepsisPanel({
               ? `⚠ Sepsis OPA Triggered — Time Zero (${sepsisEval.bundleName})`
               : "✓ Sepsis OPA & Deterioration Index Monitor"}
           </strong>
-          <span className={sepsisEval.triggered ? "badge badge-alert" : "badge badge-info"}>
-            SIRS {sepsisEval.sirsCount}/3 • Lactate {lactate.toFixed(1)} mmol/L
-          </span>
+          <div className="btn-group">
+            <span className={sepsisEval.triggered ? "badge badge-alert" : "badge badge-info"}>
+              SIRS {sepsisEval.sirsCount}/3 • Lactate {lactate.toFixed(1)} mmol/L
+            </span>
+            <span
+              className={
+                diEval.acuity === "HIGH_RISK"
+                  ? "badge badge-alert"
+                  : diEval.acuity === "MODERATE_RISK"
+                    ? "badge badge-warn"
+                    : "badge badge-info"
+              }
+            >
+              DI {diEval.score}/100 ({diEval.acuity})
+            </span>
+          </div>
         </div>
         <div className="form-grid">
           <label>
@@ -201,8 +241,8 @@ export function OrdersSepsisPanel({
             <input
               type="number"
               step="0.1"
-              value={lactate}
-              onChange={(e) => setLactate(Number(e.target.value) || 0)}
+              value={lactateStr}
+              onChange={(e) => setLactateStr(e.target.value)}
             />
           </label>
           <label>
@@ -210,24 +250,24 @@ export function OrdersSepsisPanel({
             <input
               type="number"
               step="0.1"
-              value={tempC}
-              onChange={(e) => setTempC(Number(e.target.value) || 0)}
+              value={tempCStr}
+              onChange={(e) => setTempCStr(e.target.value)}
             />
           </label>
           <label>
             HR (bpm)
             <input
               type="number"
-              value={hrBpm}
-              onChange={(e) => setHrBpm(Number(e.target.value) || 0)}
+              value={hrBpmStr}
+              onChange={(e) => setHrBpmStr(e.target.value)}
             />
           </label>
           <label>
             SBP (mmHg)
             <input
               type="number"
-              value={sbpMmhg}
-              onChange={(e) => setSbpMmhg(Number(e.target.value) || 0)}
+              value={sbpMmhgStr}
+              onChange={(e) => setSbpMmhgStr(e.target.value)}
             />
           </label>
           <label>
@@ -235,8 +275,8 @@ export function OrdersSepsisPanel({
             <input
               type="number"
               step="0.1"
-              value={wbcCount}
-              onChange={(e) => setWbcCount(Number(e.target.value) || 0)}
+              value={wbcCountStr}
+              onChange={(e) => setWbcCountStr(e.target.value)}
             />
           </label>
         </div>
@@ -247,11 +287,11 @@ export function OrdersSepsisPanel({
         <div className="row-between">
           <h4>Preset Order &amp; Medication Catalog (Zero Free-Text Ambiguity)</h4>
           <div className="btn-group">
-            <label className="ward-label">
+            <label className="epcs-check-label">
               <input type="checkbox" checked={pushMfaOk} onChange={(e) => setPushMfaOk(e.target.checked)} />
               EPCS Push MFA Verified
             </label>
-            <label className="ward-label">
+            <label className="epcs-check-label">
               <input type="checkbox" checked={hasDea} onChange={(e) => setHasDea(e.target.checked)} />
               Prescriber DEA Active
             </label>
@@ -314,7 +354,7 @@ export function OrdersSepsisPanel({
               onClick={() => {
                 const next = nextSpecimenStage(specimenStage);
                 setSpecimenStage(next);
-                onStatusBanner(`Lab specimen advanced to ${next} for ${patientMrn}.`);
+                onStatusBanner(`Lab specimen advanced to ${next} for ${patient.mrn}.`);
               }}
             >
               Advance Specimen Stage

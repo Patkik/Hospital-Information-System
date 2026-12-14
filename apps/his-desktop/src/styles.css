@@ -24,6 +24,13 @@ body {
   font-size: var(--font-size-base);
 }
 
+.his-shell button,
+.his-shell input,
+.his-shell select,
+.his-shell textarea {
+  font-size: inherit;
+}
+
 .his-shell p,
 .his-shell .prose-measure {
   max-width: var(--prose-measure);
@@ -200,7 +207,7 @@ body {
   height: 44px;
   border-radius: 50%;
   background: var(--accent-secondary);
-  color: #ffffff;
+  color: var(--text-on-accent-secondary);
   display: grid;
   place-items: center;
   font-weight: 700;
@@ -300,7 +307,7 @@ body {
 
 .ctab-active {
   background: var(--accent-secondary);
-  color: #ffffff;
+  color: var(--text-on-accent-secondary);
   border-color: var(--accent-secondary);
 }
 
@@ -342,7 +349,7 @@ body {
 .subtab-active,
 .pill-active {
   background: var(--accent-primary);
-  color: #ffffff;
+  color: var(--text-on-accent-primary);
   border-color: var(--accent-primary);
 }
 
@@ -447,7 +454,7 @@ body {
 
 .btn-primary {
   background: var(--accent-primary);
-  color: #ffffff;
+  color: var(--text-on-accent-primary);
   border-color: var(--accent-primary-hover);
 }
 
@@ -471,9 +478,24 @@ body {
 }
 
 .btn-signin {
-  background: #dcfce7;
-  color: #14532d;
-  border-color: #15803d;
+  background: var(--btn-signin-bg);
+  color: var(--btn-signin-text);
+  border-color: var(--btn-signin-border);
+}
+
+.epcs-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--hit-target-min);
+  padding: 4px 8px;
+  font-size: var(--font-size-meta);
+  cursor: pointer;
+}
+
+.epcs-check-label input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
 }
 
 .btn-link {

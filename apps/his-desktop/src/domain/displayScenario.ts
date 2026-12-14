@@ -90,6 +90,7 @@ export interface VitalTrackPoint {
   value: number;
   secondaryValue?: number;
   displayValue: string;
+  shortValue?: string;
   outOfRange: boolean;
 }
 
@@ -133,12 +134,13 @@ export function buildVitalTracks(points: readonly VitalDayPoint[]): VitalTrackSe
       dashed: "6 3",
       domainMin: 50,
       domainMax: 185,
-      normalRange: [90, 120],
+      normalRange: [90, 140],
       points: points.map((p) => ({
         date: p.date,
         value: p.sbp,
         secondaryValue: p.dbp,
         displayValue: `${p.sbp}/${p.dbp}`,
+        shortValue: `${p.sbp}/${p.dbp}`,
         outOfRange: p.sbp < 90 || p.sbp > 140,
       })),
     },
@@ -156,6 +158,7 @@ export function buildVitalTracks(points: readonly VitalDayPoint[]): VitalTrackSe
         date: p.date,
         value: p.spo2,
         displayValue: `${p.spo2}% (${p.o2Note})`,
+        shortValue: `${p.spo2}%`,
         outOfRange: p.spo2 < 95,
       })),
     },

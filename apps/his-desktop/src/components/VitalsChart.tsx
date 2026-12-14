@@ -4,9 +4,11 @@ import type { VitalDayPoint } from "../data/samplePatients";
 export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
   const tracks = buildVitalTracks(points);
   const width = 560;
-  const trackH = 74;
+  const trackH = 92;
   const padX = 52;
-  const padY = 12;
+  const padY = 14;
+  const axisPadBottom = 18;
+  const plotH = trackH - padY - axisPadBottom;
   const plotW = width - padX * 2;
 
   const xFor = (idx: number, count: number) =>
@@ -14,7 +16,7 @@ export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
 
   const yFor = (val: number, min: number, max: number) => {
     const clamped = Math.min(max, Math.max(min, val));
-    return padY + (trackH - padY * 2) - ((clamped - min) / (max - min)) * (trackH - padY * 2);
+    return padY + plotH - ((clamped - min) / (max - min)) * plotH;
   };
 
   return (
@@ -44,6 +46,20 @@ export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
               return `${i === 0 ? "M" : "L"} ${x} ${y}`;
             })
             .join(" ");
+          const hasDbp = track.points.some((pt) => pt.secondaryValue !== undefined);
+          const dbpPath = hasDbp
+            ? track.points
+                .map((pt, i) => {
+                  const x = xFor(i, track.points.length).toFixed(1);
+                  const y = yFor(
+                    pt.secondaryValue ?? pt.value,
+                    track.domainMin,
+                    track.domainMax,
+                  ).toFixed(1);
+                  return `${i === 0 ? "M" : "L"} ${x} ${y}`;
+                })
+                .join(" ")
+            : "";
 
           return (
             <div key={track.id} className="vitals-track-row">
@@ -93,11 +109,37 @@ export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
                   strokeDasharray={track.dashed}
                 />
 
+                {hasDbp && (
+                  <path
+                    className="vitals-dbp-line"
+                    d={dbpPath}
+                    fill="none"
+                    stroke="var(--text-secondary)"
+                    strokeWidth="1.8"
+                    strokeDasharray="3 3"
+                  />
+                )}
+
                 {track.points.map((pt, i) => {
                   const x = xFor(i, track.points.length);
                   const y = yFor(pt.value, track.domainMin, track.domainMax);
+                  const yDbp =
+                    pt.secondaryValue !== undefined
+                      ? yFor(pt.secondaryValue, track.domainMin, track.domainMax)
+                      : null;
+                  const labelY = y < padY + 12 ? y + 14 : y - 7;
                   return (
                     <g key={`${track.id}-${pt.date}`}>
+                      {yDbp !== null && (
+                        <circle
+                          cx={x}
+                          cy={yDbp}
+                          r="2.8"
+                          fill="var(--bg-surface)"
+                          stroke="var(--text-secondary)"
+                          strokeWidth="1.6"
+                        />
+                      )}
                       <circle
                         cx={x}
                         cy={y}
@@ -106,13 +148,23 @@ export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
                       />
                       <text
                         x={x}
-                        y={Math.max(11, y - 6)}
+                        y={labelY}
                         textAnchor="middle"
-                        fontSize="11"
+                        fontSize="10.5"
                         fontWeight={pt.outOfRange ? "700" : "600"}
                         fill="var(--text-primary)"
                       >
-                        {pt.displayValue}
+                        {pt.shortValue ?? pt.displayValue}
+                      </text>
+                      <text
+                        className="vitals-axis-label tabular-nums"
+                        x={x}
+                        y={trackH - 4}
+                        textAnchor="middle"
+                        fontSize="9.5"
+                        fill="var(--text-muted)"
+                      >
+                        {pt.date}
                       </text>
                     </g>
                   );
@@ -121,14 +173,6 @@ export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
             </div>
           );
         })}
-
-        <div className="vitals-date-axis" aria-label="Synchronized Dates">
-          {points.map((pt) => (
-            <span key={pt.date} className="tabular-nums">
-              {pt.date}
-            </span>
-          ))}
-        </div>
       </div>
     </div>
   );

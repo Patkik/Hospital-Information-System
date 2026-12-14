@@ -15,9 +15,14 @@ export interface PatientTabState {
   patientName: string;
   capabilities: CapabilityVector;
   noteDraft: string;
+  signedNoteStamp: string | null;
   stickyNotePersonal: string;
   stickyNoteSpecialty: string;
   flowsheetComment: string;
+  macroLines: FlowsheetMacroLine[];
+  zplPreview: string;
+  administeredOrderIds: Record<string, boolean>;
+  marAttemptKeys: Record<string, string>;
 }
 
 export interface TabStore {
@@ -33,6 +38,7 @@ export interface OpenPatientTabInput {
   accountNo: string;
   patientName: string;
   capabilities: CapabilityVector;
+  macroLines?: FlowsheetMacroLine[];
 }
 
 export interface DoubleScanInput {
@@ -101,11 +107,21 @@ export function openPatientTab(store: TabStore, input: OpenPatientTabInput): Tab
     return { ...store, activeTabId: input.tabId };
   }
   const tab: PatientTabState = {
-    ...input,
+    tabId: input.tabId,
+    patientId: input.patientId,
+    mrn: input.mrn,
+    accountNo: input.accountNo,
+    patientName: input.patientName,
+    capabilities: input.capabilities,
     noteDraft: "",
+    signedNoteStamp: null,
     stickyNotePersonal: "",
     stickyNoteSpecialty: "",
     flowsheetComment: "",
+    macroLines: input.macroLines ? [...input.macroLines] : [],
+    zplPreview: "",
+    administeredOrderIds: {},
+    marAttemptKeys: {},
   };
   return {
     activeTabId: input.tabId,
@@ -141,6 +157,106 @@ export function updateTabNoteDraft(store: TabStore, tabId: string, noteDraft: st
       [tabId]: {
         ...target,
         noteDraft,
+        signedNoteStamp: null,
+      },
+    },
+  };
+}
+
+export function setTabSignedNote(
+  store: TabStore,
+  tabId: string,
+  signedNoteStamp: string | null,
+): TabStore {
+  const target = store.tabs[tabId];
+  if (!target) return store;
+  return {
+    ...store,
+    tabs: {
+      ...store.tabs,
+      [tabId]: {
+        ...target,
+        signedNoteStamp,
+      },
+    },
+  };
+}
+
+export function updateTabMacroLines(
+  store: TabStore,
+  tabId: string,
+  macroLines: FlowsheetMacroLine[],
+): TabStore {
+  const target = store.tabs[tabId];
+  if (!target) return store;
+  return {
+    ...store,
+    tabs: {
+      ...store.tabs,
+      [tabId]: {
+        ...target,
+        macroLines,
+      },
+    },
+  };
+}
+
+export function updateTabZplPreview(store: TabStore, tabId: string, zplPreview: string): TabStore {
+  const target = store.tabs[tabId];
+  if (!target) return store;
+  return {
+    ...store,
+    tabs: {
+      ...store.tabs,
+      [tabId]: {
+        ...target,
+        zplPreview,
+      },
+    },
+  };
+}
+
+export function markTabOrderAdministered(
+  store: TabStore,
+  tabId: string,
+  orderId: string,
+  idempotencyKey: string,
+): TabStore {
+  const target = store.tabs[tabId];
+  if (!target) return store;
+  return {
+    ...store,
+    tabs: {
+      ...store.tabs,
+      [tabId]: {
+        ...target,
+        administeredOrderIds: {
+          ...target.administeredOrderIds,
+          [orderId]: true,
+        },
+        marAttemptKeys: {
+          ...target.marAttemptKeys,
+          [orderId]: idempotencyKey,
+        },
+      },
+    },
+  };
+}
+
+export function setTabCapabilities(
+  store: TabStore,
+  tabId: string,
+  capabilities: CapabilityVector,
+): TabStore {
+  const target = store.tabs[tabId];
+  if (!target) return store;
+  return {
+    ...store,
+    tabs: {
+      ...store.tabs,
+      [tabId]: {
+        ...target,
+        capabilities,
       },
     },
   };

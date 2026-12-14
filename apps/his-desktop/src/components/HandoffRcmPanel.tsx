@@ -59,6 +59,22 @@ function formatCentavos(cents: number): string {
   })}`;
 }
 
+function buildInitialMedRecItems(patient: SamplePatient): MedRecItem[] {
+  const homeMedName = patient.acrFirstCase.code.startsWith("I50")
+    ? "carvedilol 12.5 mg PO BID"
+    : "metFORMIN 500 mg PO BID";
+  const inpatientItems: MedRecItem[] = patient.marOrders.map((order, idx) => ({
+    id: `in-${order.orderId}-${idx}`,
+    name: order.medicationTallman,
+    origin: "INPATIENT",
+    disposition: "AUTO_DC",
+  }));
+  return [
+    { id: `hm-${patient.patientId}`, name: homeMedName, origin: "HOME", disposition: "PENDING" },
+    ...inpatientItems,
+  ];
+}
+
 export function HandoffRcmPanel({
   patient,
   canEdit,
@@ -70,13 +86,12 @@ export function HandoffRcmPanel({
   shiftHours: 8 | 12;
   onStatusBanner: (msg: string) => void;
 }) {
-  const [meds, setMeds] = useState<MedRecItem[]>([
-    { id: "hm1", name: "Metformin 500 mg PO BID", origin: "HOME", disposition: "PENDING" },
-    { id: "hm2", name: "cefTRIAXone 1 g IVPB", origin: "INPATIENT", disposition: "AUTO_DC" },
-  ]);
-  const [cptCode, setCptCode] = useState("99223");
+  const [meds, setMeds] = useState<MedRecItem[]>(() => buildInitialMedRecItems(patient));
+  const [cptCode, setCptCode] = useState(
+    patient.wardCode === "ICU" ? "99291" : "99223",
+  );
   const [cptModifier, setCptModifier] = useState("25");
-  const [icdPointerInput, setIcdPointerInput] = useState("J15.9");
+  const [icdPointerInput, setIcdPointerInput] = useState(patient.acrFirstCase.code);
   const [avsText, setAvsText] = useState("");
 
   const medRecCheck = canFinalizeMedRec(meds);

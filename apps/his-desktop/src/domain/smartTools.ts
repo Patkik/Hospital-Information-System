@@ -24,6 +24,10 @@ export const SMART_LIST_OPTIONS: Record<string, readonly string[]> = {
   "Follow-Up Interval": ["3 days", "7 days", "14 days"],
 };
 
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function expandSmartTools(
   text: string,
   ctx: SmartLinkContext,
@@ -31,9 +35,8 @@ export function expandSmartTools(
 ): string {
   let out = text;
   for (const [dotKey, expansion] of Object.entries(phrases)) {
-    if (out.includes(dotKey)) {
-      out = out.split(dotKey).join(expansion);
-    }
+    const pattern = new RegExp(`(^|[\\s\\n(])${escapeRegex(dotKey)}(?=$|[\\s.,;:!?)\\n])`, "g");
+    out = out.replace(pattern, (_m, prefix: string) => `${prefix}${expansion}`);
   }
 
   const replacements: Record<string, string> = {
@@ -67,6 +70,25 @@ export function findWildcardSpans(text: string): WildcardSpan[] {
     idx = found + 3;
   }
   return spans;
+}
+
+export function replaceWildcardAt(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  replacement: string,
+): { text: string; cursorOffset: number } {
+  const spans = findWildcardSpans(text);
+  if (spans.length === 0) {
+    const next = text.length > 0 ? `${text} ${replacement}` : replacement;
+    return { text: next, cursorOffset: next.length };
+  }
+  const target =
+    spans.find((s) => s.start === selStart && s.end === selEnd) ??
+    spans.find((s) => s.start >= Math.max(0, selStart - 3)) ??
+    spans[0];
+  const nextText = text.slice(0, target.start) + replacement + text.slice(target.end);
+  return { text: nextText, cursorOffset: target.start + replacement.length };
 }
 
 export function canSignClinicalNote(text: string): {

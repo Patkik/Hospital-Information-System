@@ -6,6 +6,7 @@ import {
   canSignClinicalNote,
   expandSmartTools,
   findWildcardSpans,
+  replaceWildcardAt,
 } from "./domain/smartTools";
 import { HandoffRcmPanel } from "./components/HandoffRcmPanel";
 import { OrdersSepsisPanel } from "./components/OrdersSepsisPanel";
@@ -29,6 +30,7 @@ import {
 } from "./data/samplePatients";
 import {
   SCENARIO_METADATA,
+  classifyAlertTier,
   filterClinicalAlerts,
   type DisplayScenario,
 } from "./domain/displayScenario";
@@ -37,17 +39,22 @@ import {
   canCommitFlowsheetMacro,
   closePatientTab,
   createTabStore,
+  denyAllCapabilities,
   evaluateDoubleScan,
   isStagedMock,
+  markTabOrderAdministered,
   openPatientTab,
   resolveShortcutAction,
+  setTabCapabilities,
+  setTabSignedNote,
   signOutCapabilities,
   updateTabFlowsheetComment,
+  updateTabMacroLines,
   updateTabNoteDraft,
   updateTabStickyNotes,
+  updateTabZplPreview,
   verifyThreePlusOne,
   type CapabilityVector,
-  type FlowsheetMacroLine,
   type TabStore,
 } from "./domain/clinicalSafety";
 import {
@@ -94,6 +101,28 @@ function formatCentavosPhp(cents: number): string {
   })}`;
 }
 
+function renderClinicalFlagBadge(flag: string) {
+  const upper = flag.trim().toUpperCase();
+  const tier = classifyAlertTier(upper);
+  const badgeClass =
+    tier === 1 ? "badge badge-alert" : tier === 2 ? "badge badge-warn" : "badge badge-info";
+  const prefix =
+    upper.includes("PANIC") || upper.includes("CRITICAL")
+      ? "⛔"
+      : upper.includes("LOW")
+        ? "▼"
+        : upper.includes("HIGH")
+          ? "▲"
+          : upper.includes("DUE")
+            ? "◷"
+            : "✓";
+  return (
+    <span className={badgeClass}>
+      {prefix} {upper}
+    </span>
+  );
+}
+
 export function App() {
   const [displayScenario, setDisplayScenario] = useState<DisplayScenario>("daylight");
   const [abnormalOnlyAlerts, setAbnormalOnlyAlerts] = useState(false);
@@ -110,8 +139,9 @@ export function App() {
   const [acknowledgedInBasketIds, setAcknowledgedInBasketIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [signedNoteIds, setSignedNoteIds] = useState<Record<string, string>>({});
   const noteEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingWildcardJumpRef = useRef(false);
+  const lastWildcardSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const [showEpicMenu, setShowEpicMenu] = useState(false);
   const [showChartSearch, setShowChartSearch] = useState(false);
   const [chartSearchQuery, setChartSearchQuery] = useState("");
@@ -125,6 +155,7 @@ export function App() {
       accountNo: SAMPLE_PATIENTS[0].accountNo,
       patientName: SAMPLE_PATIENTS[0].fullName,
       capabilities: SAMPLE_PATIENTS[0].capabilities,
+      macroLines: SAMPLE_PATIENTS[0].macroPresetLines,
     }),
   );
 
@@ -134,16 +165,11 @@ export function App() {
   const [activeInterval, setActiveInterval] = useState<(typeof FLOWSHEET_INTERVALS)[number]>("4Hr");
   const [nowColumnTimestamp, setNowColumnTimestamp] = useState<string | null>(null);
 
-  const [macroLines, setMacroLines] = useState<FlowsheetMacroLine[]>(
-    SAMPLE_PATIENTS[0].macroPresetLines,
-  );
   const [scannedWristband, setScannedWristband] = useState("");
   const [scannedMedication, setScannedMedication] = useState("");
   const [selectedMarOrderId, setSelectedMarOrderId] = useState(
     SAMPLE_PATIENTS[0].marOrders[0].orderId,
   );
-  const [administeredOrderIds, setAdministeredOrderIds] = useState<Record<string, boolean>>({});
-  const [zplPreview, setZplPreview] = useState<string>("");
   const [statusBanner, setStatusBanner] = useState<string>(
     "Signed into active ward shift — zero-trust capabilities evaluated via his-bff.",
   );
@@ -187,12 +213,51 @@ export function App() {
 
   useEffect(() => {
     if (activePatient) {
-      setMacroLines(activePatient.macroPresetLines);
       setSelectedMarOrderId(activePatient.marOrders[0]?.orderId ?? "");
       setScannedWristband("");
       setScannedMedication("");
     }
   }, [activePatient?.patientId]);
+
+  useEffect(() => {
+    if (!liveBffMode) return;
+    const wardSlug = selectedWard.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    void hisClient.fetchWardRoster(wardSlug).catch((err: { message?: string }) => {
+      setStatusBanner(err.message ?? "Live BFF ward roster check failed fail-closed.");
+    });
+  }, [liveBffMode, selectedWard, hisClient]);
+
+  useEffect(() => {
+    if (!liveBffMode || !activeTab) return;
+    void hisClient
+      .fetchCapabilities("patient_chart", activeTab.patientId, "higher")
+      .then((env) => {
+        setTabStore((s) => setTabCapabilities(s, activeTab.tabId, env.capabilities));
+      })
+      .catch((err: { message?: string }) => {
+        setTabStore((s) => setTabCapabilities(s, activeTab.tabId, denyAllCapabilities()));
+        setStatusBanner(err.message ?? "BFF capability check failed; chart locked fail-closed.");
+      });
+  }, [liveBffMode, activeTab?.tabId, activeTab?.patientId, signedInShift, hisClient]);
+
+  useEffect(() => {
+    if (!pendingWildcardJumpRef.current || activeChartTab !== "Notes" || !activeTab) return;
+    if (!noteEditorRef.current) return;
+    pendingWildcardJumpRef.current = false;
+    const spans = findWildcardSpans(activeTab.noteDraft);
+    if (spans.length > 0) {
+      const cur = noteEditorRef.current.selectionEnd ?? 0;
+      const nextSpan = spans.find((s) => s.start >= cur) ?? spans[0];
+      noteEditorRef.current.focus();
+      noteEditorRef.current.setSelectionRange(nextSpan.start, nextSpan.end);
+      lastWildcardSelectionRef.current = { start: nextSpan.start, end: nextSpan.end };
+      setStatusBanner(
+        `F2 jumped to '***' wildcard (${spans.length} remaining) at offset ${nextSpan.start}.`,
+      );
+    } else {
+      setStatusBanner("No unresolved '***' wildcards in note draft.");
+    }
+  }, [activeChartTab, activeTab?.tabId, activeTab?.noteDraft]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -210,13 +275,18 @@ export function App() {
         setShowEpicMenu((prev) => !prev);
       } else if (action === "SMARTLIST_WILDCARD_JUMP" && activeTab && effectiveCapabilities.can_edit) {
         e.preventDefault();
-        setActiveChartTab("Notes");
+        if (activeChartTab !== "Notes") {
+          pendingWildcardJumpRef.current = true;
+          setActiveChartTab("Notes");
+          return;
+        }
         const spans = findWildcardSpans(activeTab.noteDraft);
         if (spans.length > 0 && noteEditorRef.current) {
           const cur = noteEditorRef.current.selectionEnd ?? 0;
           const nextSpan = spans.find((s) => s.start >= cur) ?? spans[0];
           noteEditorRef.current.focus();
           noteEditorRef.current.setSelectionRange(nextSpan.start, nextSpan.end);
+          lastWildcardSelectionRef.current = { start: nextSpan.start, end: nextSpan.end };
           setStatusBanner(
             `F2 jumped to '***' wildcard (${spans.length} remaining) at offset ${nextSpan.start}.`,
           );
@@ -231,7 +301,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, effectiveCapabilities.can_edit]);
+  }, [activeTab, activeChartTab, effectiveCapabilities.can_edit]);
 
   const activeMarOrder =
     activePatient?.marOrders.find((o) => o.orderId === selectedMarOrderId) ??
@@ -263,11 +333,21 @@ export function App() {
         mrn: patient.mrn,
         accountNo: patient.accountNo,
         patientName: patient.fullName,
-        capabilities: patient.capabilities,
+        capabilities: liveBffMode ? denyAllCapabilities() : patient.capabilities,
+        macroLines: patient.macroPresetLines,
       }),
     );
     setShowWardRoster(false);
     setStatusBanner(`Opened isolated chart tab for ${patient.fullName} (${patient.mrn}).`);
+  };
+
+  const handleOpenQrModal = () => {
+    setVerifyTargetId("");
+    setVerifyName("");
+    setVerifySex("F");
+    setVerifyDob("");
+    setVerifyMrn("");
+    setShowQrModal(true);
   };
 
   const handleThreePlusOneOpen = () => {
@@ -293,12 +373,17 @@ export function App() {
     setStatusBanner(check.reason);
     if (check.verified) {
       setShowQrModal(false);
+      setVerifyTargetId("");
+      setVerifyName("");
+      setVerifyDob("");
+      setVerifyMrn("");
       handleOpenPatientFromRoster(candidate);
     }
   };
 
   const handleAdministerDose = async () => {
-    if (!activePatient || !activeMarOrder || !effectiveCapabilities.can_edit) return;
+    if (!activePatient || !activeTab || !activeMarOrder || !effectiveCapabilities.can_edit) return;
+    if (activeTab.administeredOrderIds[activeMarOrder.orderId]) return;
     const nativeCheck = await verifyDoubleScanNative({
       expectedMrn: activePatient.mrn,
       expectedMedBarcode: activeMarOrder.expectedBarcode,
@@ -309,21 +394,27 @@ export function App() {
       setStatusBanner(nativeCheck.reason);
       return;
     }
-    setAdministeredOrderIds((prev) => ({ ...prev, [activeMarOrder.orderId]: true }));
+    const attemptKey =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `mar-${activeTab.tabId}-${activeMarOrder.orderId}-${Date.now()}`;
+    setTabStore((s) =>
+      markTabOrderAdministered(s, activeTab.tabId, activeMarOrder.orderId, attemptKey),
+    );
     setStatusBanner(
-      `Administered ${activeMarOrder.medicationTallman} to ${activePatient.mrn} (${nativeCheck.reason}).`,
+      `Administered ${activeMarOrder.medicationTallman} to ${activePatient.mrn} (idempotency ${attemptKey.slice(0, 8)}).`,
     );
   };
 
   const handlePreviewZpl = async (orderSummary: string) => {
-    if (!activePatient) return;
+    if (!activePatient || !activeTab) return;
     const zpl = await renderThermalLabelPreview({
       fullName: activePatient.fullName,
       dob: activePatient.dob,
       mrn: activePatient.mrn,
       orderSummary,
     });
-    setZplPreview(zpl);
+    setTabStore((s) => updateTabZplPreview(s, activeTab.tabId, zpl));
   };
 
   const filteredSearchHits = useMemo(() => {
@@ -418,25 +509,66 @@ export function App() {
             type="button"
             className={signedInShift ? "btn-signout" : "btn-signin"}
             onClick={() => {
-              const next = !signedInShift;
-              setSignedInShift(next);
-              if (!next) {
+              const targetState = !signedInShift;
+              if (!liveBffMode) {
+                setSignedInShift(targetState);
+                if (!targetState) setClaimedPatientIds(new Set());
+                setStatusBanner(
+                  targetState
+                    ? "Ward Sign-In recorded: OpenFGA active_shift_window granted."
+                    : "Ward Sign-Out completed: OpenFGA HIGHER_CONSISTENCY revoked chart edit/view.",
+                );
+                return;
+              }
+              const shiftId = `shift-${selectedWard.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+              if (targetState) {
+                void hisClient
+                  .signInWardShift(shiftId, shiftHours)
+                  .then((env) => {
+                    setSignedInShift(env.data.active && env.capabilities.can_view);
+                    if (activeTab) {
+                      setTabStore((s) => setTabCapabilities(s, activeTab.tabId, env.capabilities));
+                    }
+                    setStatusBanner(
+                      env.capabilities.can_view
+                        ? "Live BFF Ward Sign-In confirmed by OpenFGA."
+                        : "Live BFF Ward Sign-In returned deny-all capabilities.",
+                    );
+                  })
+                  .catch((err: { message?: string }) => {
+                    setSignedInShift(false);
+                    if (activeTab) {
+                      setTabStore((s) =>
+                        setTabCapabilities(s, activeTab.tabId, denyAllCapabilities()),
+                      );
+                    }
+                    setStatusBanner(err.message ?? "BFF shift sign-in failed fail-closed.");
+                  });
+              } else {
                 setClaimedPatientIds(new Set());
+                void hisClient
+                  .signOutWardShift(shiftId)
+                  .then(() => {
+                    setSignedInShift(false);
+                    if (activeTab) {
+                      setTabStore((s) =>
+                        setTabCapabilities(s, activeTab.tabId, denyAllCapabilities()),
+                      );
+                    }
+                    setStatusBanner(
+                      "Live BFF Ward Sign-Out completed with HIGHER_CONSISTENCY.",
+                    );
+                  })
+                  .catch((err: { message?: string }) => {
+                    setSignedInShift(false);
+                    if (activeTab) {
+                      setTabStore((s) =>
+                        setTabCapabilities(s, activeTab.tabId, denyAllCapabilities()),
+                      );
+                    }
+                    setStatusBanner(err.message ?? "BFF shift sign-out failed fail-closed.");
+                  });
               }
-              if (liveBffMode) {
-                const shiftId = `shift-${selectedWard.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-                const call = next
-                  ? hisClient.signInWardShift(shiftId, shiftHours)
-                  : hisClient.signOutWardShift(shiftId);
-                void call.catch((err: { message?: string }) => {
-                  setStatusBanner(err.message ?? "BFF shift call failed fail-closed.");
-                });
-              }
-              setStatusBanner(
-                next
-                  ? "Ward Sign-In recorded: OpenFGA active_shift_window granted."
-                  : "Ward Sign-Out completed: OpenFGA HIGHER_CONSISTENCY revoked chart edit/view.",
-              );
             }}
           >
             {signedInShift ? "Sign Out Ward" : "Sign In Ward"}
@@ -458,7 +590,7 @@ export function App() {
             The Brain &amp; InBasket ({activePatient ? activePatient.inBasketItems.filter((i) => !acknowledgedInBasketIds.has(i.id)).length : 0})
           </button>
 
-          <button type="button" className="btn-primary" onClick={() => setShowQrModal(true)}>
+          <button type="button" className="btn-primary" onClick={handleOpenQrModal}>
             QR / 3+1 Check
           </button>
 
@@ -667,7 +799,7 @@ export function App() {
         </main>
       ) : (
         <div className="workspace-grid">
-          <Storyboard patient={activePatient} onQuickQrClick={() => setShowQrModal(true)} />
+          <Storyboard patient={activePatient} onQuickQrClick={handleOpenQrModal} />
 
           <main className="chart-main">
             <SpotlightBar
@@ -761,7 +893,19 @@ export function App() {
                               <td>{enc.date}</td>
                               <td>{enc.location}</td>
                               <td>{enc.provider}</td>
-                              <td>{enc.type}</td>
+                              <td>
+                                {enc.careEverywhereExternal && (
+                                  <span
+                                    className="care-everywhere-e"
+                                    role="img"
+                                    aria-label="External (Care Everywhere)"
+                                    title="External (Care Everywhere)"
+                                  >
+                                    e
+                                  </span>
+                                )}
+                                {enc.type}
+                              </td>
                               <td>{enc.summary}</td>
                             </tr>
                           ))}
@@ -799,6 +943,7 @@ export function App() {
                             {enc.careEverywhereExternal && (
                               <span
                                 className="care-everywhere-e"
+                                role="img"
                                 aria-label="External (Care Everywhere)"
                                 title="External (Care Everywhere)"
                               >
@@ -824,6 +969,7 @@ export function App() {
                             {n.careEverywhereExternal && (
                               <span
                                 className="care-everywhere-e"
+                                role="img"
                                 aria-label="External (Care Everywhere)"
                                 title="External (Care Everywhere)"
                               >
@@ -882,15 +1028,7 @@ export function App() {
                             <td>{l.date}</td>
                             <td>{l.test}</td>
                             <td>{l.result}</td>
-                            <td>
-                              <span
-                                className={
-                                  l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"
-                                }
-                              >
-                                {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
-                              </span>
-                            </td>
+                            <td>{renderClinicalFlagBadge(l.flag)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -923,7 +1061,7 @@ export function App() {
               </section>
             )}
 
-            {activeChartTab === "Flowsheet" && (
+            {activeChartTab === "Flowsheet" && activeTab && (
               <section className="panel">
                 <div className="row-between">
                   <div className="subtabs">
@@ -970,22 +1108,26 @@ export function App() {
                     Verification Required
                   </h4>
                   <ul className="macro-list">
-                    {macroLines.map((line) => (
+                    {activeTab.macroLines.map((line) => (
                       <li key={line.id}>
                         <label className="macro-item">
                           <input
                             type="checkbox"
                             checked={line.verified}
                             disabled={!effectiveCapabilities.can_edit}
-                            onChange={(e) =>
-                              setMacroLines((prev) =>
-                                prev.map((item) =>
-                                  item.id === line.id
-                                    ? { ...item, verified: e.target.checked }
-                                    : item,
-                                ),
-                              )
-                            }
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setTabStore((s) => {
+                                const cur = s.tabs[activeTab.tabId]?.macroLines ?? [];
+                                return updateTabMacroLines(
+                                  s,
+                                  activeTab.tabId,
+                                  cur.map((item) =>
+                                    item.id === line.id ? { ...item, verified: checked } : item,
+                                  ),
+                                );
+                              });
+                            }}
                           />
                           <span>
                             <strong>{line.label}:</strong> {line.value}
@@ -998,10 +1140,9 @@ export function App() {
                   <label className="comment-field">
                     <span>F6 Clinical Comment ({activePatient.mrn}):</span>
                     <input
-                      value={activeTab?.flowsheetComment ?? ""}
+                      value={activeTab.flowsheetComment}
                       disabled={!effectiveCapabilities.can_edit}
                       onChange={(e) => {
-                        if (!activeTab) return;
                         const val = e.target.value;
                         setTabStore((s) => updateTabFlowsheetComment(s, activeTab.tabId, val));
                       }}
@@ -1012,14 +1153,17 @@ export function App() {
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={!effectiveCapabilities.can_edit || !canCommitFlowsheetMacro(macroLines)}
+                    disabled={
+                      !effectiveCapabilities.can_edit ||
+                      !canCommitFlowsheetMacro(activeTab.macroLines)
+                    }
                     onClick={() =>
                       setStatusBanner(
-                        `Committed verified Flowsheet Macro (${macroLines.length} lines) to ${activePatient.mrn}.`,
+                        `Committed verified Flowsheet Macro (${activeTab.macroLines.length} lines) to ${activePatient.mrn}.`,
                       )
                     }
                   >
-                    {canCommitFlowsheetMacro(macroLines)
+                    {canCommitFlowsheetMacro(activeTab.macroLines)
                       ? "Save Verified Macro"
                       : "Verify All Lines to Unlock Save"}
                   </button>
@@ -1027,12 +1171,12 @@ export function App() {
               </section>
             )}
 
-            {activeChartTab === "MAR" && (
+            {activeChartTab === "MAR" && activeTab && (
               <section className="panel">
                 <h3>Bedside Double-Scan MAR (TALLman Lettering + Lock Guard)</h3>
                 <div className="mar-grid">
                   {activePatient.marOrders.map((order) => {
-                    const isDone = administeredOrderIds[order.orderId];
+                    const isDone = activeTab.administeredOrderIds[order.orderId];
                     return (
                       <div key={order.orderId} className="card-box">
                         <div className="row-between">
@@ -1105,19 +1249,25 @@ export function App() {
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={!effectiveCapabilities.can_edit || !marDoubleScan.administerUnlocked}
+                      disabled={
+                        !effectiveCapabilities.can_edit ||
+                        !marDoubleScan.administerUnlocked ||
+                        Boolean(activeTab.administeredOrderIds[activeMarOrder.orderId])
+                      }
                       onClick={() => void handleAdministerDose()}
                     >
-                      {marDoubleScan.administerUnlocked
-                        ? "✓ Administer Dose"
-                        : "🔒 Administer Dose Locked"}
+                      {activeTab.administeredOrderIds[activeMarOrder.orderId]
+                        ? "✓ Dose Administered (Idempotent)"
+                        : marDoubleScan.administerUnlocked
+                          ? "✓ Administer Dose"
+                          : "🔒 Administer Dose Locked"}
                     </button>
                   </div>
                 )}
 
-                {zplPreview && (
+                {activeTab.zplPreview && (
                   <pre className="zpl-box" aria-label="Thermal Label ZPL Preview">
-                    {zplPreview}
+                    {activeTab.zplPreview}
                   </pre>
                 )}
               </section>
@@ -1173,12 +1323,15 @@ export function App() {
                           onChange={(e) => {
                             const val = e.target.value;
                             if (!val) return;
+                            const sel = lastWildcardSelectionRef.current;
                             setTabStore((s) => {
-                              const draft = activeTab.noteDraft;
-                              const replaced = draft.includes("***")
-                                ? draft.replace("***", val)
-                                : `${draft} ${val}`.trim();
-                              return updateTabNoteDraft(s, activeTab.tabId, replaced);
+                              const cur = s.tabs[activeTab.tabId]?.noteDraft ?? "";
+                              const next = replaceWildcardAt(cur, sel.start, sel.end, val);
+                              lastWildcardSelectionRef.current = {
+                                start: next.cursorOffset,
+                                end: next.cursorOffset,
+                              };
+                              return updateTabNoteDraft(s, activeTab.tabId, next.text);
                             });
                             e.target.value = "";
                           }}
@@ -1200,11 +1353,20 @@ export function App() {
                     className="note-editor"
                     disabled={!effectiveCapabilities.can_edit}
                     value={activeTab.noteDraft}
-                    onChange={(e) => {
-                      const expanded = expandSmartTools(e.target.value, smartCtx);
-                      setTabStore((s) => updateTabNoteDraft(s, activeTab.tabId, expanded));
+                    onSelect={(e) => {
+                      lastWildcardSelectionRef.current = {
+                        start: e.currentTarget.selectionStart ?? 0,
+                        end: e.currentTarget.selectionEnd ?? 0,
+                      };
                     }}
-                    placeholder="Type .cap_progress, @NAME@, @VITALS@, @ALLERGIES@, or *** wildcards (F2 jumps)..."
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const selEnd = e.target.selectionEnd ?? raw.length;
+                      const shouldExpand = /[\s\n.,;:!?@)]$/.test(raw.slice(0, selEnd));
+                      const nextText = shouldExpand ? expandSmartTools(raw, smartCtx) : raw;
+                      setTabStore((s) => updateTabNoteDraft(s, activeTab.tabId, nextText));
+                    }}
+                    placeholder="Type .cap_progress + space, @NAME@, @VITALS@, @ALLERGIES@, or *** wildcards (F2 jumps)..."
                   />
 
                   <div
@@ -1264,14 +1426,14 @@ export function App() {
                       disabled={!effectiveCapabilities.can_edit || !signCheck.allowed}
                       onClick={() => {
                         const stamp = new Date().toLocaleTimeString();
-                        setSignedNoteIds((prev) => ({ ...prev, [activeTab.tabId]: stamp }));
+                        setTabStore((s) => setTabSignedNote(s, activeTab.tabId, stamp));
                         setStatusBanner(
                           `Legal clinical note signed for ${activePatient.mrn} at ${stamp}.`,
                         );
                       }}
                     >
-                      {signedNoteIds[activeTab.tabId]
-                        ? `✓ Signed (${signedNoteIds[activeTab.tabId]})`
+                      {activeTab.signedNoteStamp
+                        ? `✓ Signed (${activeTab.signedNoteStamp})`
                         : signCheck.allowed
                           ? "Sign Legal Note"
                           : "🔒 Resolve *** Wildcards to Sign"}
@@ -1311,11 +1473,7 @@ export function App() {
                         <td>{l.date}</td>
                         <td>{l.test}</td>
                         <td>{l.result}</td>
-                        <td>
-                          <span className={l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"}>
-                            {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
-                          </span>
-                        </td>
+                        <td>{renderClinicalFlagBadge(l.flag)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1357,21 +1515,25 @@ export function App() {
                     </div>
                   ))}
                 </div>
-                <HandoffRcmPanel
-                  patient={activePatient}
-                  canEdit={effectiveCapabilities.can_edit}
-                  shiftHours={shiftHours}
-                  onStatusBanner={setStatusBanner}
-                />
+                {activeTab && (
+                  <HandoffRcmPanel
+                    key={activeTab.tabId}
+                    patient={activePatient}
+                    canEdit={effectiveCapabilities.can_edit}
+                    shiftHours={shiftHours}
+                    onStatusBanner={setStatusBanner}
+                  />
+                )}
               </section>
             )}
 
-            {activeChartTab === "Orders" && (
+            {activeChartTab === "Orders" && activeTab && (
               <OrdersSepsisPanel
-                patientMrn={activePatient.mrn}
+                key={activeTab.tabId}
+                patient={activePatient}
                 canEdit={effectiveCapabilities.can_edit}
                 onPreviewZpl={(summary) => void handlePreviewZpl(summary)}
-                zplPreview={zplPreview}
+                zplPreview={activeTab.zplPreview}
                 onStatusBanner={setStatusBanner}
               />
             )}
