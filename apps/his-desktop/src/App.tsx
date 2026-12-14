@@ -1,4 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
+import { createHisClient } from "./api/hisClient";
+import {
+  PatientListWorkspace,
+  resolveCapabilitiesAfterSignOut,
+} from "./components/PatientListWorkspace";
 import { Storyboard } from "./components/Storyboard";
 import { VitalsChart } from "./components/VitalsChart";
 import {
@@ -83,6 +88,10 @@ export function App() {
   const [selectedWard, setSelectedWard] = useState<SamplePatient["wardCode"]>("M/S Ward 1");
   const [shiftHours, setShiftHours] = useState<8 | 12>(8);
   const [signedInShift, setSignedInShift] = useState(true);
+  const [liveBffMode, setLiveBffMode] = useState(false);
+  const [claimedPatientIds, setClaimedPatientIds] = useState<Set<string>>(
+    () => new Set([SAMPLE_PATIENTS[0].patientId]),
+  );
   const [showWardRoster, setShowWardRoster] = useState(false);
   const [showEpicMenu, setShowEpicMenu] = useState(false);
   const [showChartSearch, setShowChartSearch] = useState(false);
@@ -142,10 +151,17 @@ export function App() {
     [activeTab?.patientId],
   );
 
+  const hisClient = useMemo(
+    () => createHisClient("http://127.0.0.1:8088", "11111111-1111-4111-8111-111111111111"),
+    [],
+  );
+
   // Effective capabilities are fail-closed on Sign-Out (simulating OpenFGA HIGHER_CONSISTENCY)
   const effectiveCapabilities: CapabilityVector = useMemo(() => {
     if (!signedInShift || !activeTab) {
-      return signOutCapabilities();
+      return resolveCapabilitiesAfterSignOut(
+        activeTab?.capabilities ?? signOutCapabilities(),
+      );
     }
     return activeTab.capabilities;
   }, [signedInShift, activeTab]);
@@ -360,10 +376,38 @@ export function App() {
 
           <button
             type="button"
+            className={liveBffMode ? "btn-signin" : "btn-secondary"}
+            onClick={() => {
+              const next = !liveBffMode;
+              setLiveBffMode(next);
+              setStatusBanner(
+                next
+                  ? "Live his-bff transport enabled (127.0.0.1:8088, HttpOnly cookie + CSRF)."
+                  : "Sample Clinical Demo mode active (no live his-server required).",
+              );
+            }}
+          >
+            {liveBffMode ? "Mode: Live BFF" : "Mode: Sample Demo"}
+          </button>
+
+          <button
+            type="button"
             className={signedInShift ? "btn-signout" : "btn-signin"}
             onClick={() => {
               const next = !signedInShift;
               setSignedInShift(next);
+              if (!next) {
+                setClaimedPatientIds(new Set());
+              }
+              if (liveBffMode) {
+                const shiftId = `shift-${selectedWard.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+                const call = next
+                  ? hisClient.signInWardShift(shiftId, shiftHours)
+                  : hisClient.signOutWardShift(shiftId);
+                void call.catch((err: { message?: string }) => {
+                  setStatusBanner(err.message ?? "BFF shift call failed fail-closed.");
+                });
+              }
               setStatusBanner(
                 next
                   ? "Ward Sign-In recorded: OpenFGA active_shift_window granted."
@@ -469,55 +513,27 @@ export function App() {
         </span>
       </div>
 
-      {/* Ward Roster Drawer */}
+      {/* 4-Pane Ward Roster Drawer */}
       {showWardRoster && (
-        <section className="panel roster-panel" aria-label="Ward Login & Patient List">
-          <div className="row-between">
-            <h3>Screen A: Ward Roster — {selectedWard}</h3>
-            <button type="button" className="btn-link" onClick={() => setShowWardRoster(false)}>
-              Close Roster
-            </button>
-          </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Room / Bed</th>
-                <th>Patient / MRN</th>
-                <th>Age / Sex</th>
-                <th>Diagnosis</th>
-                <th>Provider</th>
-                <th>Code Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {SAMPLE_PATIENTS.map((p) => (
-                <tr key={p.patientId}>
-                  <td>{p.roomBed}</td>
-                  <td>
-                    <strong>{p.fullName}</strong>
-                    <div className="muted">{p.mrn}</div>
-                  </td>
-                  <td>
-                    {p.ageYears}y / {p.legalSex}
-                  </td>
-                  <td>{p.admittingDiagnosis}</td>
-                  <td>{p.attendingProvider}</td>
-                  <td>{p.codeStatus}</td>
-                  <td>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => handleOpenPatientFromRoster(p)}
-                    >
-                      Open Chart Tab
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
+        <PatientListWorkspace
+          patients={SAMPLE_PATIENTS}
+          selectedWard={selectedWard}
+          onSelectWard={setSelectedWard}
+          claimedPatientIds={claimedPatientIds}
+          onToggleClaimPatient={(patientId) =>
+            setClaimedPatientIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(patientId)) {
+                next.delete(patientId);
+              } else {
+                next.add(patientId);
+              }
+              return next;
+            })
+          }
+          onOpenPatientChart={handleOpenPatientFromRoster}
+          onClose={() => setShowWardRoster(false)}
+        />
       )}
 
       {/* 3+1 Patient Verification Modal (Never auto-selects first row) */}
