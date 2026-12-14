@@ -1,93 +1,135 @@
+import { buildVitalTracks } from "../domain/displayScenario";
 import type { VitalDayPoint } from "../data/samplePatients";
 
 export function VitalsChart({ points }: { points: VitalDayPoint[] }) {
+  const tracks = buildVitalTracks(points);
   const width = 560;
-  const height = 190;
-  const padX = 48;
-  const padTop = 22;
-  const padBottom = 34;
+  const trackH = 74;
+  const padX = 52;
+  const padY = 12;
   const plotW = width - padX * 2;
-  const plotH = height - padTop - padBottom;
 
-  const yMin = 60;
-  const yMax = 165;
-  const xFor = (idx: number) =>
-    points.length <= 1 ? padX + plotW / 2 : padX + (idx / (points.length - 1)) * plotW;
-  const yFor = (val: number) =>
-    padTop + plotH - ((Math.min(yMax, Math.max(yMin, val)) - yMin) / (yMax - yMin)) * plotH;
+  const xFor = (idx: number, count: number) =>
+    count <= 1 ? padX + plotW / 2 : padX + (idx / (count - 1)) * plotW;
 
-  const hrPath = points
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${xFor(i).toFixed(1)} ${yFor(p.hr).toFixed(1)}`)
-    .join(" ");
-  const sbpPath = points
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${xFor(i).toFixed(1)} ${yFor(p.sbp).toFixed(1)}`)
-    .join(" ");
-  const spo2Path = points
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${xFor(i).toFixed(1)} ${yFor(p.spo2).toFixed(1)}`)
-    .join(" ");
+  const yFor = (val: number, min: number, max: number) => {
+    const clamped = Math.min(max, Math.max(min, val));
+    return padY + (trackH - padY * 2) - ((clamped - min) / (max - min)) * (trackH - padY * 2);
+  };
 
   return (
     <div className="vitals-chart-wrap">
-      <div className="vitals-legend" aria-label="Color-blind-safe Vitals Legend">
-        <span>● HR (bpm)</span>
-        <span>■ SBP (mmHg, dashed)</span>
-        <span>▲ SpO2 (%, dotted)</span>
-        <span>◇ Temp (°C)</span>
+      <div className="vitals-legend" aria-label="Color-blind-safe Synchronized Vitals Legend">
+        {tracks.map((track) => {
+          const latest = track.points[track.points.length - 1];
+          return (
+            <span key={track.id} className="vitals-legend-pill">
+              <span aria-hidden="true">{track.symbol}</span> {track.label}:{" "}
+              <strong className="tabular-nums">
+                {latest ? `${latest.displayValue} ${track.unit}` : "—"}
+              </strong>
+            </span>
+          );
+        })}
       </div>
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="vitals-svg"
-        role="img"
-        aria-label="7-Day Graphic Vitals Trend"
-      >
-        {[80, 100, 120, 140, 160].map((tick) => {
-          const y = yFor(tick);
+
+      <div className="vitals-tracks-stack">
+        {tracks.map((track) => {
+          const yBandTop = yFor(track.normalRange[1], track.domainMin, track.domainMax);
+          const yBandBottom = yFor(track.normalRange[0], track.domainMin, track.domainMax);
+          const path = track.points
+            .map((pt, i) => {
+              const x = xFor(i, track.points.length).toFixed(1);
+              const y = yFor(pt.value, track.domainMin, track.domainMax).toFixed(1);
+              return `${i === 0 ? "M" : "L"} ${x} ${y}`;
+            })
+            .join(" ");
+
           return (
-            <g key={tick}>
-              <line x1={padX} y1={y} x2={width - padX} y2={y} stroke="#e2e8f0" strokeWidth="1" />
-              <text x={padX - 8} y={y + 4} textAnchor="end" fontSize="10" fill="#475569">
-                {tick}
-              </text>
-            </g>
+            <div key={track.id} className="vitals-track-row">
+              <div className="vitals-track-header">
+                <span>
+                  <span aria-hidden="true">{track.symbol}</span> <strong>{track.label}</strong>{" "}
+                  <span className="muted">
+                    (Ref: {track.normalRange[0]}–{track.normalRange[1]} {track.unit})
+                  </span>
+                </span>
+              </div>
+              <svg
+                viewBox={`0 0 ${width} ${trackH}`}
+                className="vitals-svg"
+                role="img"
+                aria-label={`${track.label} trend`}
+              >
+                <rect
+                  x={padX}
+                  y={yBandTop}
+                  width={plotW}
+                  height={Math.max(2, yBandBottom - yBandTop)}
+                  fill="var(--chart-band-fill)"
+                />
+                <line
+                  x1={padX}
+                  y1={yBandTop}
+                  x2={width - padX}
+                  y2={yBandTop}
+                  stroke="var(--chart-grid-line)"
+                  strokeDasharray="2 2"
+                />
+                <line
+                  x1={padX}
+                  y1={yBandBottom}
+                  x2={width - padX}
+                  y2={yBandBottom}
+                  stroke="var(--chart-grid-line)"
+                  strokeDasharray="2 2"
+                />
+
+                <path
+                  d={path}
+                  fill="none"
+                  stroke={track.stroke}
+                  strokeWidth="2.4"
+                  strokeDasharray={track.dashed}
+                />
+
+                {track.points.map((pt, i) => {
+                  const x = xFor(i, track.points.length);
+                  const y = yFor(pt.value, track.domainMin, track.domainMax);
+                  return (
+                    <g key={`${track.id}-${pt.date}`}>
+                      <circle
+                        cx={x}
+                        cy={y}
+                        r={pt.outOfRange ? "4.2" : "3.2"}
+                        fill={pt.outOfRange ? "#d97706" : track.stroke}
+                      />
+                      <text
+                        x={x}
+                        y={Math.max(11, y - 6)}
+                        textAnchor="middle"
+                        fontSize="11"
+                        fontWeight={pt.outOfRange ? "700" : "600"}
+                        fill="var(--text-primary)"
+                      >
+                        {pt.displayValue}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
           );
         })}
 
-        <path d={sbpPath} fill="none" stroke="#0f4c81" strokeWidth="2.2" strokeDasharray="6 3" />
-        <path d={hrPath} fill="none" stroke="#b91c1c" strokeWidth="2.2" />
-        <path d={spo2Path} fill="none" stroke="#0f766e" strokeWidth="2.2" strokeDasharray="2 3" />
-
-        {points.map((p, i) => {
-          const x = xFor(i);
-          const yHr = yFor(p.hr);
-          const ySbp = yFor(p.sbp);
-          const ySpo2 = yFor(p.spo2);
-          return (
-            <g key={p.date}>
-              <circle cx={x} cy={yHr} r="3.5" fill="#b91c1c" />
-              <text x={x} y={yHr - 7} textAnchor="middle" fontSize="10" fill="#991b1b">
-                {p.hr}
-              </text>
-
-              <rect x={x - 3.5} y={ySbp - 3.5} width="7" height="7" fill="#0f4c81" />
-              <text x={x} y={ySbp - 8} textAnchor="middle" fontSize="10" fill="#0f4c81">
-                {p.sbp}/{p.dbp}
-              </text>
-
-              <polygon
-                points={`${x},${ySpo2 - 4} ${x - 4},${ySpo2 + 3} ${x + 4},${ySpo2 + 3}`}
-                fill="#0f766e"
-              />
-              <text x={x} y={ySpo2 + 13} textAnchor="middle" fontSize="10" fill="#0f766e">
-                {p.spo2}%
-              </text>
-
-              <text x={x} y={height - 14} textAnchor="middle" fontSize="10" fill="#334155">
-                {p.date} • {p.tempC.toFixed(1)}°C ({p.o2Note})
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+        <div className="vitals-date-axis" aria-label="Synchronized Dates">
+          {points.map((pt) => (
+            <span key={pt.date} className="tabular-nums">
+              {pt.date}
+            </span>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }

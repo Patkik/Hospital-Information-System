@@ -1,0 +1,107 @@
+/* Scenario-Based Clinical Readability Design Tokens (Europe PMC + WCAG 2.2) */
+
+:root,
+[data-ui-scenario="daylight"] {
+  color-scheme: light;
+  --bg-canvas: #f4f6f9;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #f8fafc;
+  --bg-header: #0f3d5e;
+  --bg-tabs-bar: #e2e8f0;
+  --bg-table-stripe: #f8fafc;
+  --bg-table-hover: #eff6ff;
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --text-on-header: #ffffff;
+  --text-emphasis: #0f4c81;
+
+  --border-subtle: #cbd5e1;
+  --border-control: #64748b;
+  --focus-ring: #0f4c81;
+
+  --accent-primary: #0f766e;
+  --accent-primary-hover: #115e59;
+  --accent-secondary: #0f4c81;
+
+  /* 3-Tier Anti-Fatigue Alert Tokens */
+  --alert-t1-bg: #fef2f2;
+  --alert-t1-text: #7f1d1d;
+  --alert-t1-border: #dc2626;
+  --alert-t2-bg: #fef3c7;
+  --alert-t2-text: #78350f;
+  --alert-t2-border: #d97706;
+  --alert-t3-bg: #e0f2fe;
+  --alert-t3-text: #075985;
+  --alert-t3-border: #0284c7;
+
+  --sticky-yellow-bg: #fef9c3;
+  --sticky-yellow-border: #ca8a04;
+  --sticky-blue-bg: #dbeafe;
+  --sticky-blue-border: #2563eb;
+
+  --font-size-base: 15px;
+  --font-size-meta: 0.875rem;
+  --hit-target-min: 36px;
+  --prose-measure: 68ch;
+  --chart-band-fill: rgba(15, 118, 110, 0.12);
+  --chart-grid-line: #e2e8f0;
+}
+
+/* Night-Shift / Low-Light Rounding (PMC11175232: forbid red body text under negative polarity; favor soft amber + warm white) */
+[data-ui-scenario="night"] {
+  color-scheme: dark;
+  --bg-canvas: #0e1520;
+  --bg-surface: #162030;
+  --bg-surface-alt: #1d2a3d;
+  --bg-header: #09101a;
+  --bg-tabs-bar: #131c2b;
+  --bg-table-stripe: #1a2638;
+  --bg-table-hover: #22324a;
+
+  --text-primary: #eef2f6;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --text-on-header: #eef2f6;
+  --text-emphasis: #fbbf24;
+
+  --border-subtle: #334155;
+  --border-control: #94a3b8;
+  --focus-ring: #fbbf24;
+
+  --accent-primary: #0d9488;
+  --accent-primary-hover: #0f766e;
+  --accent-secondary: #38bdf8;
+
+  /* High-contrast chips avoiding saturated red body text on dark canvas */
+  --alert-t1-bg: #2a1822;
+  --alert-t1-text: #fde68a;
+  --alert-t1-border: #fb7185;
+  --alert-t2-bg: #2b2110;
+  --alert-t2-text: #fde68a;
+  --alert-t2-border: #fbbf24;
+  --alert-t3-bg: #132a3e;
+  --alert-t3-text: #bae6fd;
+  --alert-t3-border: #38bdf8;
+
+  --sticky-yellow-bg: #2b2410;
+  --sticky-yellow-border: #fbbf24;
+  --sticky-blue-bg: #15253c;
+  --sticky-blue-border: #38bdf8;
+
+  --font-size-base: 15px;
+  --font-size-meta: 0.875rem;
+  --hit-target-min: 38px;
+  --prose-measure: 68ch;
+  --chart-band-fill: rgba(45, 212, 191, 0.14);
+  --chart-grid-line: #334155;
+}
+
+/* Bedside MAR & Tablet Rounding (1.125x typography + >=44px Fitts's Law touch floor) */
+[data-ui-scenario="bedside"] {
+  --font-size-base: 18px;
+  --font-size-meta: 0.95rem;
+  --hit-target-min: 44px;
+  --prose-measure: 62ch;
+}

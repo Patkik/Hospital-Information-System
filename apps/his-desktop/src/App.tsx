@@ -12,6 +12,11 @@ import {
   type SamplePatient,
 } from "./data/samplePatients";
 import {
+  SCENARIO_METADATA,
+  filterClinicalAlerts,
+  type DisplayScenario,
+} from "./domain/displayScenario";
+import {
   buildTabSubmissionPayload,
   canCommitFlowsheetMacro,
   closePatientTab,
@@ -73,6 +78,8 @@ function formatCentavosPhp(cents: number): string {
 }
 
 export function App() {
+  const [displayScenario, setDisplayScenario] = useState<DisplayScenario>("daylight");
+  const [abnormalOnlyAlerts, setAbnormalOnlyAlerts] = useState(false);
   const [selectedWard, setSelectedWard] = useState<SamplePatient["wardCode"]>("M/S Ward 1");
   const [shiftHours, setShiftHours] = useState<8 | 12>(8);
   const [signedInShift, setSignedInShift] = useState(true);
@@ -292,7 +299,7 @@ export function App() {
   }, [activePatient, chartSearchQuery]);
 
   return (
-    <div className="his-shell">
+    <div className="his-shell" data-ui-scenario={displayScenario}>
       {/* Top Hospital Header */}
       <header className="top-bar">
         <div className="top-bar-left">
@@ -313,6 +320,21 @@ export function App() {
         </div>
 
         <div className="top-bar-controls">
+          <label className="ward-label">
+            <span>Display</span>
+            <select
+              aria-label="Clinical Display Scenario"
+              value={displayScenario}
+              onChange={(e) => setDisplayScenario(e.target.value as DisplayScenario)}
+            >
+              {Object.values(SCENARIO_METADATA).map((spec) => (
+                <option key={spec.id} value={spec.id}>
+                  {spec.shortLabel}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <label className="ward-label">
             <span>Unit</span>
             <select
@@ -726,34 +748,49 @@ export function App() {
                 )}
 
                 {activeReviewSubTab === "Labs" && (
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Date</th>
-                        <th>Test</th>
-                        <th>Result</th>
-                        <th>Flag (Icon + Text)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activePatient.labs.map((l) => (
-                        <tr key={`${l.date}-${l.test}`}>
-                          <td>{l.date}</td>
-                          <td>{l.test}</td>
-                          <td>{l.result}</td>
-                          <td>
-                            <span
-                              className={
-                                l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"
-                              }
-                            >
-                              {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
-                            </span>
-                          </td>
+                  <div className="summary-stack">
+                    <div className="row-between">
+                      <strong>Laboratory Results (3-Tier Anti-Fatigue Filter)</strong>
+                      <button
+                        type="button"
+                        className={abnormalOnlyAlerts ? "pill pill-active" : "pill"}
+                        onClick={() => setAbnormalOnlyAlerts((v) => !v)}
+                      >
+                        {abnormalOnlyAlerts ? "✓ Showing Abnormal / Panic Only" : "Abnormal / Panic Only"}
+                      </button>
+                    </div>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Date</th>
+                          <th>Test</th>
+                          <th>Result</th>
+                          <th>Flag (Icon + Text)</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {filterClinicalAlerts(
+                          activePatient.labs.map((l) => ({ ...l, dedupeKey: `${l.date}-${l.test}` })),
+                          { abnormalOnly: abnormalOnlyAlerts, deduplicate: true },
+                        ).map((l) => (
+                          <tr key={`${l.date}-${l.test}`}>
+                            <td>{l.date}</td>
+                            <td>{l.test}</td>
+                            <td>{l.result}</td>
+                            <td>
+                              <span
+                                className={
+                                  l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"
+                                }
+                              >
+                                {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
 
                 {activeReviewSubTab === "Diagnostic Scans" && (
@@ -894,7 +931,7 @@ export function App() {
                     return (
                       <div key={order.orderId} className="card-box">
                         <div className="row-between">
-                          <strong>{order.medicationTallman}</strong>
+                          <strong className="tallman-drug">{order.medicationTallman}</strong>
                           <span
                             className={
                               isDone
@@ -1059,7 +1096,16 @@ export function App() {
 
             {activeChartTab === "Result Review" && (
               <section className="panel">
-                <h3>Result Review (Labs &amp; Imaging Provenance)</h3>
+                <div className="row-between">
+                  <h3>Result Review (Labs &amp; Imaging Provenance)</h3>
+                  <button
+                    type="button"
+                    className={abnormalOnlyAlerts ? "pill pill-active" : "pill"}
+                    onClick={() => setAbnormalOnlyAlerts((v) => !v)}
+                  >
+                    {abnormalOnlyAlerts ? "✓ Showing Abnormal / Panic Only" : "Abnormal / Panic Only"}
+                  </button>
+                </div>
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -1070,12 +1116,19 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {activePatient.labs.map((l) => (
+                    {filterClinicalAlerts(
+                      activePatient.labs.map((l) => ({ ...l, dedupeKey: `${l.date}-${l.test}` })),
+                      { abnormalOnly: abnormalOnlyAlerts, deduplicate: true },
+                    ).map((l) => (
                       <tr key={`rr-${l.date}-${l.test}`}>
                         <td>{l.date}</td>
                         <td>{l.test}</td>
                         <td>{l.result}</td>
-                        <td>{l.flag}</td>
+                        <td>
+                          <span className={l.flag === "NORMAL" ? "badge badge-info" : "badge badge-warn"}>
+                            {l.flag === "NORMAL" ? "✓ NORMAL" : `▲ ${l.flag}`}
+                          </span>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
