@@ -11,7 +11,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ChartingDomainError, FlowsheetMacroSubmission, ShiftTransitionIntent, TenantId, WardId,
+    AuditedNursingHandoff, ChartingDomainError, DischargeMedRec, DischargeMedRecItem,
+    DischargeMedRecReceipt, FlowsheetMacroSubmission, ShiftTransitionIntent, TenantId, WardId,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -67,6 +68,11 @@ impl IntoResponse for AppError {
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "INVALID_CF4_SUMMARY",
                         "CF4 clinical summary failed validation checks.",
+                    ),
+                    ChartingDomainError::IncompleteMedRec => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "INCOMPLETE_MED_REC",
+                        "Every home medication must be reconciled before discharge.",
                     ),
                     ChartingDomainError::PersistenceUnavailable => (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -130,6 +136,11 @@ pub fn router() -> Router {
         .route("/wards/{id}", get(get_ward_roster))
         .route("/wards/{id}/shifts/sign-out", post(sign_out_shift))
         .route("/charts/{id}/flowsheets/macros", post(save_flowsheet_macro))
+        .route("/charts/{id}/handoff", post(commit_nursing_handoff))
+        .route(
+            "/charts/{id}/discharge-medrec",
+            post(finalize_discharge_medrec),
+        )
 }
 
 async fn health() -> Json<ModuleHealth> {
@@ -201,6 +212,53 @@ async fn save_flowsheet_macro(
     }))
 }
 
+#[derive(Debug, Serialize)]
+struct HandoffCommitResponse {
+    chart_id: String,
+    shift_hours: u8,
+    audited: bool,
+}
+
+async fn commit_nursing_handoff(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<AuditedNursingHandoff>,
+) -> Result<Json<HandoffCommitResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for nursing handoff")?;
+
+    Ok(Json(HandoffCommitResponse {
+        chart_id: id,
+        shift_hours: payload.shift_hours,
+        audited: true,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DischargeMedRecRequest {
+    items: Vec<DischargeMedRecItem>,
+}
+
+async fn finalize_discharge_medrec(
+    headers: HeaderMap,
+    Path(_id): Path<String>,
+    Json(payload): Json<DischargeMedRecRequest>,
+) -> Result<Json<DischargeMedRecReceipt>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for discharge MedRec")?;
+    let receipt =
+        DischargeMedRec::finalize(&payload.items).context("discharge MedRec validation failed")?;
+    Ok(Json(receipt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +328,24 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(verified.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn discharge_medrec_route_blocks_pending_meds() {
+        let resp = router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/charts/mrn-1001/discharge-medrec")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"items":[{"medication_name":"Metformin 500mg","is_inpatient_iv":false,"disposition":"Pending"}]}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

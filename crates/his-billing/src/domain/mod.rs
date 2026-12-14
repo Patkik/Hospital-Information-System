@@ -275,6 +275,37 @@ pub fn render_cf4_staged_mock_xml(
     ))
 }
 
+/// Automated charge capture line linked to Whole Account Review (exact integer minor units).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChargeCaptureLine {
+    pub source_event: String,
+    pub cpt_code: String,
+    pub modifier_2digit: Option<String>,
+    pub icd10_pointers: Vec<String>,
+    pub amount_cents: i64,
+}
+
+/// Validates ICD-10-CM <-> CPT/HCPCS diagnosis pointer links and optional 2-digit CPT modifier.
+pub fn validate_diagnosis_pointer_links(
+    cpt_code: &str,
+    modifier_2digit: Option<&str>,
+    icd10_pointers: &[String],
+) -> Result<(), BillingDomainError> {
+    if cpt_code.trim().is_empty()
+        || icd10_pointers.is_empty()
+        || icd10_pointers.iter().any(|c| c.trim().is_empty())
+    {
+        return Err(BillingDomainError::UnlinkedDiagnosisPointer);
+    }
+    if let Some(m) = modifier_2digit {
+        let trimmed = m.trim();
+        if trimmed.len() != 2 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(BillingDomainError::InvalidCptModifier);
+        }
+    }
+    Ok(())
+}
+
 /// Framework-agnostic repository contract for Whole Account Review and charge lines.
 #[async_trait::async_trait]
 pub trait BillingAccountRepository: Send + Sync {
@@ -301,6 +332,8 @@ pub enum BillingDomainError {
     InvalidDiagnosisPointer,
     #[error("CPT/HCPCS charge line requires at least one ICD-10-CM diagnosis pointer")]
     UnlinkedDiagnosisPointer,
+    #[error("CPT modifier must be exactly 2 alphanumeric characters")]
+    InvalidCptModifier,
     #[error("facility_fee + professional_fee must equal total_benefit")]
     InvalidCaseRateSplit,
     #[error("claim filing date cannot precede discharge date")]
@@ -443,5 +476,12 @@ mod tests {
             rollout_state: RolloutState::StagedMock,
         });
         assert_eq!(na_err, Err(BillingDomainError::ForbiddenNaDrugText));
+    }
+
+    #[test]
+    fn diagnosis_pointer_linking_rejects_empty_icd10_or_invalid_modifier() {
+        assert!(validate_diagnosis_pointer_links("99223", Some("25"), &[]).is_err());
+        assert!(validate_diagnosis_pointer_links("99223", Some("259"), &["J15.9".into()]).is_err());
+        assert!(validate_diagnosis_pointer_links("99223", Some("25"), &["J15.9".into()]).is_ok());
     }
 }

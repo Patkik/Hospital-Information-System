@@ -7,6 +7,7 @@ import {
   expandSmartTools,
   findWildcardSpans,
 } from "./domain/smartTools";
+import { HandoffRcmPanel } from "./components/HandoffRcmPanel";
 import { OrdersSepsisPanel } from "./components/OrdersSepsisPanel";
 import {
   PatientListWorkspace,
@@ -1356,6 +1357,12 @@ export function App() {
                     </div>
                   ))}
                 </div>
+                <HandoffRcmPanel
+                  patient={activePatient}
+                  canEdit={effectiveCapabilities.can_edit}
+                  shiftHours={shiftHours}
+                  onStatusBanner={setStatusBanner}
+                />
               </section>
             )}
 

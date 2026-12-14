@@ -6,15 +6,16 @@ use axum::{
     extract::Path,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::NaiveDate;
 use his_admin::domain::RolloutState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     BillingAccountId, BillingDomainError, CaseRateBenefit, CaseRateCodeSystem, CaseRateRank,
     FilingSlaStatus, MoneyCents, TenantId, evaluate_philhealth_60_day_sla,
+    validate_diagnosis_pointer_links,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -42,61 +43,63 @@ struct ErrorBody {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code, message) =
-            if let Some(domain_err) = self.0.downcast_ref::<BillingDomainError>() {
-                match domain_err {
-                    BillingDomainError::InvalidTenantContext => (
-                        StatusCode::BAD_REQUEST,
-                        "INVALID_TENANT_CONTEXT",
-                        "A valid non-nil x-tenant-id header is required.",
-                    ),
-                    BillingDomainError::InvalidAccountId => (
-                        StatusCode::BAD_REQUEST,
-                        "INVALID_ACCOUNT_ID",
-                        "Billing account ID must be a valid non-nil UUID.",
-                    ),
-                    BillingDomainError::NegativeChargeAmount => (
-                        StatusCode::BAD_REQUEST,
-                        "NEGATIVE_CHARGE_AMOUNT",
-                        "Charge amounts must be non-negative integer cents.",
-                    ),
-                    BillingDomainError::LedgerOverflow => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "LEDGER_OVERFLOW",
-                        "Monetary calculation exceeded safe bounds.",
-                    ),
-                    BillingDomainError::InvalidDiagnosisPointer
-                    | BillingDomainError::UnlinkedDiagnosisPointer => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "INVALID_DIAGNOSIS_POINTER",
-                        "Charge line requires valid ICD-10-CM diagnosis pointers (1..=12).",
-                    ),
-                    BillingDomainError::InvalidCaseRateSplit
-                    | BillingDomainError::FilingBeforeDischarge
-                    | BillingDomainError::InvalidEccsaCode
-                    | BillingDomainError::ForbiddenNaDrugText => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "INVALID_PHILHEALTH_CLAIM",
-                        "PhilHealth Case Rate or CF4 payload failed validation.",
-                    ),
-                    BillingDomainError::ExternalPhilHealthNotWired => (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "PHILHEALTH_TRANSPORT_UNAVAILABLE",
-                        "External PhilHealth PILOT/LIVE gateway is not enabled.",
-                    ),
-                    BillingDomainError::PersistenceUnavailable => (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "PERSISTENCE_UNAVAILABLE",
-                        "Billing store is not yet connected.",
-                    ),
-                }
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    "An unexpected internal error occurred.",
-                )
-            };
+        let (status, code, message) = if let Some(domain_err) =
+            self.0.downcast_ref::<BillingDomainError>()
+        {
+            match domain_err {
+                BillingDomainError::InvalidTenantContext => (
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_TENANT_CONTEXT",
+                    "A valid non-nil x-tenant-id header is required.",
+                ),
+                BillingDomainError::InvalidAccountId => (
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_ACCOUNT_ID",
+                    "Billing account ID must be a valid non-nil UUID.",
+                ),
+                BillingDomainError::NegativeChargeAmount => (
+                    StatusCode::BAD_REQUEST,
+                    "NEGATIVE_CHARGE_AMOUNT",
+                    "Charge amounts must be non-negative integer cents.",
+                ),
+                BillingDomainError::LedgerOverflow => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "LEDGER_OVERFLOW",
+                    "Monetary calculation exceeded safe bounds.",
+                ),
+                BillingDomainError::InvalidDiagnosisPointer
+                | BillingDomainError::UnlinkedDiagnosisPointer
+                | BillingDomainError::InvalidCptModifier => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_DIAGNOSIS_POINTER",
+                    "Charge line requires valid ICD-10-CM diagnosis pointers (1..=12) and 2-char CPT modifier.",
+                ),
+                BillingDomainError::InvalidCaseRateSplit
+                | BillingDomainError::FilingBeforeDischarge
+                | BillingDomainError::InvalidEccsaCode
+                | BillingDomainError::ForbiddenNaDrugText => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PHILHEALTH_CLAIM",
+                    "PhilHealth Case Rate or CF4 payload failed validation.",
+                ),
+                BillingDomainError::ExternalPhilHealthNotWired => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PHILHEALTH_TRANSPORT_UNAVAILABLE",
+                    "External PhilHealth PILOT/LIVE gateway is not enabled.",
+                ),
+                BillingDomainError::PersistenceUnavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PERSISTENCE_UNAVAILABLE",
+                    "Billing store is not yet connected.",
+                ),
+            }
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "An unexpected internal error occurred.",
+            )
+        };
 
         (
             status,
@@ -137,6 +140,10 @@ pub fn router() -> Router {
         .route(
             "/accounts/{id}/philhealth/case-rates-preview",
             get(get_case_rates_preview),
+        )
+        .route(
+            "/accounts/{id}/diagnosis-pointers",
+            post(link_diagnosis_pointers),
         )
 }
 
@@ -203,6 +210,48 @@ async fn get_case_rates_preview(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct DiagnosisPointerLinkRequest {
+    cpt_code: String,
+    modifier_2digit: Option<String>,
+    icd10_pointers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnosisPointerLinkResponse {
+    account_id: BillingAccountId,
+    cpt_code: String,
+    linked_icd10_count: usize,
+}
+
+async fn link_diagnosis_pointers(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<DiagnosisPointerLinkRequest>,
+) -> Result<Json<DiagnosisPointerLinkResponse>, AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let _tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to extract tenant context for diagnosis pointer link")?;
+    let account_id =
+        BillingAccountId::parse(&id).context("failed to parse billing account path parameter")?;
+
+    validate_diagnosis_pointer_links(
+        &payload.cpt_code,
+        payload.modifier_2digit.as_deref(),
+        &payload.icd10_pointers,
+    )
+    .context("diagnosis pointer link validation failed")?;
+
+    Ok(Json(DiagnosisPointerLinkResponse {
+        account_id,
+        cpt_code: payload.cpt_code,
+        linked_icd10_count: payload.icd10_pointers.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +301,40 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn diagnosis_pointer_route_rejects_unlinked_icd10_and_accepts_valid_link() {
+        let bad = router()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/accounts/44444444-4444-4444-8444-444444444444/diagnosis-pointers")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"cpt_code":"99223","modifier_2digit":"25","icd10_pointers":[]}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok = router()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/accounts/44444444-4444-4444-8444-444444444444/diagnosis-pointers")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"cpt_code":"99223","modifier_2digit":"25","icd10_pointers":["J15.9"]}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 }

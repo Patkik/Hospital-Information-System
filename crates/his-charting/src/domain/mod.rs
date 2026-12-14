@@ -265,6 +265,93 @@ impl ShiftWindow {
     }
 }
 
+/// Audited 12-hour nursing shift handoff replacing informal scratchpads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditedNursingHandoff {
+    pub shift_hours: u8,
+    pub latest_vitals_summary: String,
+    pub active_labs_summary: String,
+    pub ongoing_iv_infusions: Vec<String>,
+    pub care_plan_goals: String,
+}
+
+/// Medication reconciliation disposition at discharge/transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MedRecDisposition {
+    Pending,
+    Continue,
+    Modify,
+    Discontinue,
+    AutoDiscontinued,
+}
+
+/// Medication item evaluated during Post-Op & Discharge MedRec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DischargeMedRecItem {
+    pub medication_name: String,
+    pub is_inpatient_iv: bool,
+    pub disposition: MedRecDisposition,
+}
+
+impl DischargeMedRecItem {
+    #[must_use]
+    pub fn pending_home(name: impl Into<String>) -> Self {
+        Self {
+            medication_name: name.into(),
+            is_inpatient_iv: false,
+            disposition: MedRecDisposition::Pending,
+        }
+    }
+
+    #[must_use]
+    pub fn home(name: impl Into<String>, disposition: MedRecDisposition) -> Self {
+        Self {
+            medication_name: name.into(),
+            is_inpatient_iv: false,
+            disposition,
+        }
+    }
+
+    #[must_use]
+    pub fn inpatient_iv(name: impl Into<String>) -> Self {
+        Self {
+            medication_name: name.into(),
+            is_inpatient_iv: true,
+            disposition: MedRecDisposition::AutoDiscontinued,
+        }
+    }
+}
+
+/// Finalized discharge MedRec summary receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DischargeMedRecReceipt {
+    pub total_items: usize,
+    pub auto_discontinued_count: usize,
+}
+
+/// Enforces complete medication reconciliation and auto-discontinues inpatient IVs at discharge.
+#[derive(Debug, Clone, Copy)]
+pub struct DischargeMedRec;
+
+impl DischargeMedRec {
+    pub fn finalize(
+        items: &[DischargeMedRecItem],
+    ) -> Result<DischargeMedRecReceipt, ChartingDomainError> {
+        let mut auto_dc = 0usize;
+        for item in items {
+            if item.is_inpatient_iv {
+                auto_dc += 1;
+            } else if item.disposition == MedRecDisposition::Pending {
+                return Err(ChartingDomainError::IncompleteMedRec);
+            }
+        }
+        Ok(DischargeMedRecReceipt {
+            total_items: items.len(),
+            auto_discontinued_count: auto_dc,
+        })
+    }
+}
+
 /// Framework-agnostic repository contract for ward roster and shift persistence.
 #[async_trait::async_trait]
 pub trait WardShiftRepository: Send + Sync {
@@ -291,6 +378,8 @@ pub enum ChartingDomainError {
     IncompleteCf4Summary,
     #[error("CF4 requires blood pressure for patients aged 3 years and above")]
     Cf4BloodPressureRequired,
+    #[error("all home medications must have Continue, Modify, or Discontinue before discharge")]
+    IncompleteMedRec,
     #[error("charting persistence unavailable")]
     PersistenceUnavailable,
 }
@@ -363,5 +452,19 @@ mod tests {
             summary.validate(),
             Err(ChartingDomainError::Cf4BloodPressureRequired)
         );
+    }
+
+    #[test]
+    fn discharge_medrec_blocks_undecided_meds_and_auto_discontinues_inpatient_iv() {
+        let err =
+            DischargeMedRec::finalize(&[DischargeMedRecItem::pending_home("Metformin 500mg")]);
+        assert!(matches!(err, Err(ChartingDomainError::IncompleteMedRec)));
+
+        let ok = DischargeMedRec::finalize(&[
+            DischargeMedRecItem::home("Metformin 500mg", MedRecDisposition::Continue),
+            DischargeMedRecItem::inpatient_iv("cefTRIAXone 1g IVPB"),
+        ])
+        .expect("finalizes cleanly");
+        assert_eq!(ok.auto_discontinued_count, 1);
     }
 }
