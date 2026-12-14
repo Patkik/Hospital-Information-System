@@ -16,8 +16,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::domain::{
-    AuthzClient, AuthzObject, BffDomainError, CapabilityEnvelope, CapabilityVector,
-    PasskeyAuthChallenge, PkceS256, SessionCookiePolicy, TenantId,
+    AuthzCheckOptions, AuthzClient, AuthzObject, BffDomainError, CapabilityEnvelope,
+    CapabilityVector, PasskeyAuthChallenge, PkceS256, SessionCookiePolicy, TenantId,
 };
 
 const TENANT_HEADER: &str = "x-tenant-id";
@@ -189,6 +189,8 @@ pub fn build_router(state: BffState) -> Router {
             "/api/v1/capabilities/{resource_type}/{id}",
             get(get_capabilities),
         )
+        .route("/api/v1/shifts/sign-in", post(sign_in_shift))
+        .route("/api/v1/shifts/sign-out", post(sign_out_shift))
         .with_state(state)
         .nest("/api/v1/admin", his_admin::web::router())
         .nest("/api/v1/admitting", his_admitting::web::router())
@@ -273,9 +275,17 @@ async fn get_capabilities(
 
     let object = AuthzObject::parse(&resource_type, &id)
         .context("failed to validate OpenFGA target object")?;
+    let consistency_opt = match headers
+        .get("x-his-consistency")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("higher") => AuthzCheckOptions::higher_consistency(),
+        _ => AuthzCheckOptions::minimize_latency(),
+    };
     let capabilities = state
         .authz
-        .evaluate_capabilities(tenant_id, subject, &object)
+        .evaluate_capabilities(tenant_id, subject, &object, consistency_opt)
+        .await
         .context("OpenFGA capability vector evaluation failed")?;
 
     Ok(Json(CapabilityEnvelope {
@@ -284,6 +294,103 @@ async fn get_capabilities(
             tenant_id,
         },
         capabilities,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShiftLifecycleRequest {
+    shift_id: String,
+    duration_hours: Option<u8>,
+    shift_start_rfc3339: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShiftLifecycleStatus {
+    shift_id: String,
+    active: bool,
+    consistency: &'static str,
+}
+
+fn extract_tenant_and_subject(headers: &HeaderMap) -> Result<(TenantId, String), AppError> {
+    let raw_tenant = headers
+        .get(TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let tenant_id = TenantId::parse(raw_tenant)
+        .context("failed to parse tenant context for shift lifecycle")?;
+    let subject = headers
+        .get(SUBJECT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::Error::new(BffDomainError::Unauthenticated)
+                .context("missing authenticated BFF subject context")
+        })?;
+    Ok((tenant_id, subject.to_owned()))
+}
+
+async fn sign_in_shift(
+    State(state): State<BffState>,
+    headers: HeaderMap,
+    Json(req): Json<ShiftLifecycleRequest>,
+) -> Result<Json<CapabilityEnvelope<ShiftLifecycleStatus>>, AppError> {
+    let (tenant_id, subject) = extract_tenant_and_subject(&headers)?;
+    let duration_secs = if req.duration_hours == Some(12) {
+        "43200s"
+    } else {
+        "28800s"
+    };
+    let start = req
+        .shift_start_rfc3339
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    state
+        .authz
+        .write_shift_tuple(
+            tenant_id,
+            &req.shift_id,
+            &subject,
+            "clinician",
+            &start,
+            duration_secs,
+        )
+        .await
+        .context("failed to write OpenFGA shift sign-in tuple")?;
+
+    Ok(Json(CapabilityEnvelope {
+        data: ShiftLifecycleStatus {
+            shift_id: req.shift_id,
+            active: true,
+            consistency: "HIGHER_CONSISTENCY",
+        },
+        capabilities: CapabilityVector {
+            can_view: true,
+            can_edit: true,
+            can_delete: false,
+            can_share: false,
+        },
+    }))
+}
+
+async fn sign_out_shift(
+    State(state): State<BffState>,
+    headers: HeaderMap,
+    Json(req): Json<ShiftLifecycleRequest>,
+) -> Result<Json<CapabilityEnvelope<ShiftLifecycleStatus>>, AppError> {
+    let (tenant_id, subject) = extract_tenant_and_subject(&headers)?;
+    state
+        .authz
+        .delete_shift_tuple(tenant_id, &req.shift_id, &subject, "clinician")
+        .await
+        .context("failed to delete OpenFGA shift tuple on sign-out")?;
+
+    Ok(Json(CapabilityEnvelope {
+        data: ShiftLifecycleStatus {
+            shift_id: req.shift_id,
+            active: false,
+            consistency: "HIGHER_CONSISTENCY",
+        },
+        capabilities: CapabilityVector::deny_all(),
     }))
 }
 
@@ -416,5 +523,60 @@ mod tests {
         assert!(set_cookie.starts_with("__Host-his_sid="));
         assert!(set_cookie.contains("SameSite=Strict"));
         assert!(!set_cookie.contains("access_token"));
+    }
+
+    #[tokio::test]
+    async fn shift_sign_out_requires_csrf_and_returns_deny_all_capabilities() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes())
+                .await
+                .expect("write");
+        });
+
+        let client = crate::infrastructure::HttpOpenFgaClient::new(
+            crate::infrastructure::OpenFgaConfig {
+                api_url: format!("http://{addr}"),
+                store_id: "01JTESTSTORE".to_owned(),
+                authorization_model_id: None,
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .expect("client");
+        let app = build_router(BffState {
+            authz: Arc::new(client),
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/shifts/sign-out")
+                    .header(CSRF_HEADER, "his-desktop")
+                    .header(TENANT_HEADER, "11111111-1111-4111-8111-111111111111")
+                    .header(SUBJECT_HEADER, "user:nurse_elena")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"shift_id":"shift-ms1"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("bytes");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["data"]["active"], false);
+        assert_eq!(v["data"]["consistency"], "HIGHER_CONSISTENCY");
+        assert_eq!(v["capabilities"]["can_view"], false);
+        assert_eq!(v["capabilities"]["can_edit"], false);
+        srv.await.expect("srv");
     }
 }

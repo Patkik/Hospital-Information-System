@@ -22,6 +22,12 @@ impl TenantId {
     }
 }
 
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Capability vector attached by `his-bff` to every clinical API response.
 /// Frontend UI renders controls purely from these server-computed flags—never local role checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -200,6 +206,34 @@ pub struct AuthzCheckOptions {
     pub current_time_rfc3339: Option<String>,
 }
 
+impl AuthzCheckOptions {
+    /// Enforces strongly consistent OpenFGA evaluation (mandatory after ward Sign-Out).
+    #[must_use]
+    pub fn higher_consistency() -> Self {
+        Self {
+            consistency: AuthzCheckConsistency::HigherConsistency,
+            contextual_tuples: Vec::new(),
+            current_time_rfc3339: None,
+        }
+    }
+
+    /// Standard low-latency evaluation for steady-state reads.
+    #[must_use]
+    pub fn minimize_latency() -> Self {
+        Self {
+            consistency: AuthzCheckConsistency::MinimizeLatency,
+            contextual_tuples: Vec::new(),
+            current_time_rfc3339: None,
+        }
+    }
+}
+
+impl Default for AuthzCheckOptions {
+    fn default() -> Self {
+        Self::minimize_latency()
+    }
+}
+
 /// Resource target evaluated against OpenFGA schema 1.1 (`<resource_type>:<id>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthzObject {
@@ -246,14 +280,36 @@ impl AuthzObject {
 }
 
 /// Framework-agnostic OpenFGA ReBAC client contract.
+#[async_trait::async_trait]
 pub trait AuthzClient: Send + Sync {
     /// Evaluates `(can_view, can_edit, can_delete, can_share)` for `subject` on `object`.
-    fn evaluate_capabilities(
+    async fn evaluate_capabilities(
         &self,
         tenant_id: TenantId,
         subject_user_id: &str,
         object: &AuthzObject,
+        options: AuthzCheckOptions,
     ) -> Result<CapabilityVector, BffDomainError>;
+
+    /// Writes a shift-bound `active_shift_window` tuple to OpenFGA on Sign-In.
+    async fn write_shift_tuple(
+        &self,
+        tenant_id: TenantId,
+        shift_id: &str,
+        subject_user_id: &str,
+        relation: &str,
+        shift_start_rfc3339: &str,
+        duration_str: &str,
+    ) -> Result<(), BffDomainError>;
+
+    /// Deletes a shift-bound tuple from OpenFGA on Sign-Out.
+    async fn delete_shift_tuple(
+        &self,
+        tenant_id: TenantId,
+        shift_id: &str,
+        subject_user_id: &str,
+        relation: &str,
+    ) -> Result<(), BffDomainError>;
 }
 
 /// Matchable domain errors for `his-bff`.

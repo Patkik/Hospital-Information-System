@@ -1,5 +1,9 @@
 //! OpenFGA ReBAC client adapter, encrypted session store, and RLS context for `his-bff`.
 
+pub mod openfga_http;
+
+pub use openfga_http::HttpOpenFgaClient;
+
 use serde::Serialize;
 
 use crate::domain::{
@@ -73,13 +77,37 @@ pub trait EnvelopeSessionCipher: Send + Sync {
 #[derive(Debug, Default)]
 pub struct FailClosedOpenFgaClient;
 
+#[async_trait::async_trait]
 impl AuthzClient for FailClosedOpenFgaClient {
-    fn evaluate_capabilities(
+    async fn evaluate_capabilities(
         &self,
         _tenant_id: TenantId,
         _subject_user_id: &str,
         _object: &AuthzObject,
+        _options: AuthzCheckOptions,
     ) -> Result<CapabilityVector, BffDomainError> {
         Ok(CapabilityVector::deny_all())
+    }
+
+    async fn write_shift_tuple(
+        &self,
+        _tenant_id: TenantId,
+        _shift_id: &str,
+        _subject_user_id: &str,
+        _relation: &str,
+        _shift_start_rfc3339: &str,
+        _duration_str: &str,
+    ) -> Result<(), BffDomainError> {
+        Err(BffDomainError::AuthzUnavailable)
+    }
+
+    async fn delete_shift_tuple(
+        &self,
+        _tenant_id: TenantId,
+        _shift_id: &str,
+        _subject_user_id: &str,
+        _relation: &str,
+    ) -> Result<(), BffDomainError> {
+        Err(BffDomainError::AuthzUnavailable)
     }
 }
