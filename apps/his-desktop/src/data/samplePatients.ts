@@ -11,12 +11,37 @@ export type ChartTab =
 
 export type ChartReviewSubTab =
   | "Summary"
+  | "Synopsis"
   | "Encounter"
   | "Note"
   | "Procedure"
   | "Labs"
   | "Diagnostic Scans"
   | "Media";
+
+export interface BrainTask {
+  id: string;
+  hour: number;
+  category: "MED" | "LAB" | "ASSESS" | "WOUND";
+  label: string;
+  status: "OVERDUE" | "DUE" | "DONE";
+}
+
+export interface InBasketItem {
+  id: string;
+  kind: "CRITICAL_LAB" | "EPCS_COSIGN" | "RX_REFILL" | "STAFF_MSG";
+  title: string;
+  detail: string;
+  urgent: boolean;
+}
+
+export interface SpotlightMetric {
+  id: string;
+  label: string;
+  latestValue: string;
+  unit: string;
+  flag: "NORMAL" | "HIGH" | "LOW" | "PANIC";
+}
 
 export type FlowsheetSubTab =
   | "Vitals"
@@ -73,14 +98,30 @@ export interface SamplePatient {
   acrFirstCase: { code: string; desc: string; facilityCents: number; pfCents: number };
   capabilities: CapabilityVector;
   vitals7Day: VitalDayPoint[];
-  encounters: { date: string; location: string; provider: string; type: string; summary: string }[];
-  notes: { date: string; author: string; title: string; body: string }[];
+  encounters: {
+    date: string;
+    location: string;
+    provider: string;
+    type: string;
+    summary: string;
+    careEverywhereExternal?: boolean;
+  }[];
+  notes: {
+    date: string;
+    author: string;
+    title: string;
+    body: string;
+    careEverywhereExternal?: boolean;
+  }[];
   procedures: { date: string; name: string; summary: string }[];
   labs: { date: string; test: string; result: string; flag: "NORMAL" | "HIGH" | "LOW" }[];
   scans: { date: string; modality: string; impression: string }[];
   media: { date: string; title: string; kind: string }[];
   marOrders: MarOrderItem[];
   macroPresetLines: FlowsheetMacroLine[];
+  brainTasks: BrainTask[];
+  inBasketItems: InBasketItem[];
+  spotlightMetrics: SpotlightMetric[];
 }
 
 export const HOSPITAL_WARDS: SamplePatient["wardCode"][] = [
@@ -168,8 +209,9 @@ export const SAMPLE_PATIENTS: SamplePatient[] = [
         date: "11/15/2026",
         location: "Cardiology Clinic",
         provider: "Dr. Sarah Lee",
-        type: "Outpatient",
+        type: "Outpatient (External)",
         summary: "Baseline ECG normal sinus rhythm; BP controlled.",
+        careEverywhereExternal: true,
       },
       {
         date: "05/22/2024",
@@ -237,6 +279,36 @@ export const SAMPLE_PATIENTS: SamplePatient[] = [
       { id: "m1", label: "Level of Consciousness", value: "Alert & Oriented x4", verified: false },
       { id: "m2", label: "Respiratory Effort", value: "Unlabored on room air", verified: false },
       { id: "m3", label: "Peripheral IV Site", value: "Right forearm 20G patent, no phlebitis", verified: false },
+    ],
+    brainTasks: [
+      { id: "b1", hour: 8, category: "MED", label: "cefTRIAXone 1 g IVPB", status: "OVERDUE" },
+      { id: "b2", hour: 9, category: "ASSESS", label: "Q4h Respiratory & SpO2 Check", status: "DONE" },
+      { id: "b3", hour: 10, category: "LAB", label: "Repeat CBC / BMP Draw", status: "DUE" },
+      { id: "b4", hour: 12, category: "MED", label: "azithroMYCIN 500 mg PO", status: "DUE" },
+      { id: "b5", hour: 14, category: "WOUND", label: "PIV Site & Dressing Inspection", status: "DUE" },
+    ],
+    inBasketItems: [
+      {
+        id: "ib1",
+        kind: "CRITICAL_LAB",
+        title: "WBC 14.2 x10^9/L (High) — Maria Santos",
+        detail: "Resulted from Beaker Lab; correlate with CAP antibiotic response.",
+        urgent: true,
+      },
+      {
+        id: "ib2",
+        kind: "EPCS_COSIGN",
+        title: "Second Sign Needed: Morphine Sulfate 2 mg IV PRN",
+        detail: "Resident order awaiting Attending EPCS push-MFA cosign.",
+        urgent: true,
+      },
+    ],
+    spotlightMetrics: [
+      { id: "creat", label: "Creatinine", latestValue: "0.82", unit: "mg/dL", flag: "NORMAL" },
+      { id: "wbc", label: "WBC", latestValue: "8.9", unit: "x10^9/L", flag: "NORMAL" },
+      { id: "spo2", label: "SpO2", latestValue: "98", unit: "%", flag: "NORMAL" },
+      { id: "temp", label: "Temp", latestValue: "36.8", unit: "°C", flag: "NORMAL" },
+      { id: "lactate", label: "Lactate", latestValue: "1.4", unit: "mmol/L", flag: "NORMAL" },
     ],
   },
   {
@@ -314,6 +386,26 @@ export const SAMPLE_PATIENTS: SamplePatient[] = [
     macroPresetLines: [
       { id: "c1", label: "Telemetry Rhythm", value: "Normal Sinus Rhythm, no ectopy", verified: false },
       { id: "c2", label: "Edema Check", value: "Trace bilateral pedal edema (improved)", verified: false },
+    ],
+    brainTasks: [
+      { id: "cb1", hour: 7, category: "ASSESS", label: "Strict I&O + Daily Weight", status: "DONE" },
+      { id: "cb2", hour: 9, category: "MED", label: "furoSEMIDE 40 mg IVP", status: "DUE" },
+      { id: "cb3", hour: 11, category: "LAB", label: "BMP (K+ / Creatinine)", status: "DUE" },
+    ],
+    inBasketItems: [
+      {
+        id: "ib3",
+        kind: "CRITICAL_LAB",
+        title: "NT-proBNP 3,420 pg/mL (High) — Mateo Cruz",
+        detail: "Elevated heart failure biomarker; track diuresis response.",
+        urgent: true,
+      },
+    ],
+    spotlightMetrics: [
+      { id: "bnp", label: "NT-proBNP", latestValue: "3,420", unit: "pg/mL", flag: "HIGH" },
+      { id: "k", label: "Potassium", latestValue: "3.9", unit: "mmol/L", flag: "NORMAL" },
+      { id: "spo2", label: "SpO2", latestValue: "96", unit: "%", flag: "NORMAL" },
+      { id: "hr", label: "HR", latestValue: "84", unit: "bpm", flag: "NORMAL" },
     ],
   },
 ];

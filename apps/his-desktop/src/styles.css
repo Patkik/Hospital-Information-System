@@ -742,3 +742,64 @@ body {
   flex-direction: column;
   gap: 6px;
 }
+
+.brain-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.brain-col {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-surface-alt);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.brain-hour {
+  font-weight: 700;
+  color: var(--text-emphasis);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 3px;
+}
+
+.brain-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.brain-task-btn {
+  text-align: left;
+  cursor: pointer;
+}
+
+.spotlight-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.care-everywhere-e {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--alert-t3-bg);
+  border: 1px solid var(--alert-t3-border);
+  color: var(--alert-t3-text);
+  font-family: Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-weight: 700;
+  font-size: 0.9rem;
+  margin-right: 6px;
+}

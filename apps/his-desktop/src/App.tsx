@@ -5,6 +5,8 @@ import {
   resolveCapabilitiesAfterSignOut,
 } from "./components/PatientListWorkspace";
 import { Storyboard } from "./components/Storyboard";
+import { SpotlightBar, SynopsisTimeline, toggleSpotlightMetric } from "./components/SynopsisSpotlight";
+import { TheBrainTimeline } from "./components/TheBrainTimeline";
 import { VitalsChart } from "./components/VitalsChart";
 import {
   FLOWSHEET_INTERVALS,
@@ -58,6 +60,7 @@ const CHART_TABS: ChartTab[] = [
 
 const CHART_REVIEW_SUBTABS: ChartReviewSubTab[] = [
   "Summary",
+  "Synopsis",
   "Encounter",
   "Note",
   "Procedure",
@@ -93,6 +96,11 @@ export function App() {
     () => new Set([SAMPLE_PATIENTS[0].patientId]),
   );
   const [showWardRoster, setShowWardRoster] = useState(false);
+  const [showTheBrain, setShowTheBrain] = useState(false);
+  const [pinnedSpotlightIds, setPinnedSpotlightIds] = useState<string[]>(["wbc", "spo2"]);
+  const [acknowledgedInBasketIds, setAcknowledgedInBasketIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [showEpicMenu, setShowEpicMenu] = useState(false);
   const [showChartSearch, setShowChartSearch] = useState(false);
   const [chartSearchQuery, setChartSearchQuery] = useState("");
@@ -426,6 +434,14 @@ export function App() {
             Ward Patient List
           </button>
 
+          <button
+            type="button"
+            className={showTheBrain ? "btn-primary" : "btn-secondary"}
+            onClick={() => setShowTheBrain((v) => !v)}
+          >
+            The Brain &amp; InBasket ({activePatient ? activePatient.inBasketItems.filter((i) => !acknowledgedInBasketIds.has(i.id)).length : 0})
+          </button>
+
           <button type="button" className="btn-primary" onClick={() => setShowQrModal(true)}>
             QR / 3+1 Check
           </button>
@@ -601,6 +617,25 @@ export function App() {
         </div>
       )}
 
+      {/* The Brain 12h Nursing Timeline & InBasket Drawer */}
+      {showTheBrain && activePatient && (
+        <TheBrainTimeline
+          patientName={activePatient.fullName}
+          shiftHours={shiftHours}
+          tasks={activePatient.brainTasks}
+          inBasketItems={activePatient.inBasketItems}
+          onJumpToTab={(tab) => {
+            setActiveChartTab(tab);
+            setShowTheBrain(false);
+          }}
+          acknowledgedIds={acknowledgedInBasketIds}
+          onAcknowledgeInBasket={(id) =>
+            setAcknowledgedInBasketIds((prev) => new Set([...prev, id]))
+          }
+          onClose={() => setShowTheBrain(false)}
+        />
+      )}
+
       {/* Main Split Workspace: Left Storyboard + 7-Tab Clinical Chart */}
       {!activePatient || !effectiveCapabilities.can_view ? (
         <main className="denied-state">
@@ -619,6 +654,14 @@ export function App() {
           <Storyboard patient={activePatient} onQuickQrClick={() => setShowQrModal(true)} />
 
           <main className="chart-main">
+            <SpotlightBar
+              metrics={activePatient.spotlightMetrics}
+              pinnedIds={pinnedSpotlightIds}
+              onTogglePin={(id) =>
+                setPinnedSpotlightIds((prev) => toggleSpotlightMetric(prev, id, 4))
+              }
+            />
+
             {/* 7-Tab Chart Header */}
             <nav className="chart-tabs" aria-label="Primary Chart Tabs">
               {CHART_TABS.map((tab) => (
@@ -712,6 +755,16 @@ export function App() {
                   </div>
                 )}
 
+                {activeReviewSubTab === "Synopsis" && (
+                  <SynopsisTimeline
+                    patient={activePatient}
+                    pinnedIds={pinnedSpotlightIds}
+                    onTogglePin={(id) =>
+                      setPinnedSpotlightIds((prev) => toggleSpotlightMetric(prev, id, 4))
+                    }
+                  />
+                )}
+
                 {activeReviewSubTab === "Encounter" && (
                   <table className="data-table">
                     <thead>
@@ -727,6 +780,15 @@ export function App() {
                         <tr key={`${enc.date}-${enc.type}`}>
                           <td>{enc.date}</td>
                           <td>
+                            {enc.careEverywhereExternal && (
+                              <span
+                                className="care-everywhere-e"
+                                aria-label="External (Care Everywhere)"
+                                title="External (Care Everywhere)"
+                              >
+                                e
+                              </span>
+                            )}
                             {enc.type} — {enc.location}
                           </td>
                           <td>{enc.provider}</td>
@@ -742,7 +804,18 @@ export function App() {
                     {activePatient.notes.map((n) => (
                       <article key={n.title} className="card-box">
                         <div className="row-between">
-                          <strong>{n.title}</strong>
+                          <strong>
+                            {n.careEverywhereExternal && (
+                              <span
+                                className="care-everywhere-e"
+                                aria-label="External (Care Everywhere)"
+                                title="External (Care Everywhere)"
+                              >
+                                e
+                              </span>
+                            )}
+                            {n.title}
+                          </strong>
                           <span className="muted">
                             {n.date} • {n.author}
                           </span>
