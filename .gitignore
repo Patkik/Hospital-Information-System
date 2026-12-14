@@ -20,6 +20,7 @@ Thumbs.db
 
 # Ephemeral agent verification state (stamp & stop-guard)
 /.agents/.state/
+/.superpowers/
 
 # Tauri Desktop / Frontend build artifacts
 apps/*/node_modules/
