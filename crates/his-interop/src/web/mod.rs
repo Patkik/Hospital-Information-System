@@ -1,9 +1,10 @@
 //! Axum 0.8 HTTP handlers and SMART on FHIR R4 / v2.2.0 + YAKAP 2.0 routes for `his-interop`.
 
+pub mod fhir_r4;
+
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::Path,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -69,10 +70,17 @@ impl IntoResponse for AppError {
                     "INVALID_INTEROP_PAYLOAD",
                     "Interop payload failed validation rules.",
                 ),
-                InteropDomainError::InvalidFhirResourceId => (
+                InteropDomainError::InvalidFhirResourceId
+                | InteropDomainError::UnsupportedFhirResource
+                | InteropDomainError::InvalidBulkExportPrefer => (
                     StatusCode::BAD_REQUEST,
-                    "INVALID_FHIR_RESOURCE_ID",
-                    "FHIR logical ID contains invalid characters.",
+                    "INVALID_FHIR_REQUEST",
+                    "FHIR resource type, logical ID, or Bulk $export Prefer header is invalid.",
+                ),
+                InteropDomainError::SmartScopeDenied => (
+                    StatusCode::FORBIDDEN,
+                    "SMART_SCOPE_DENIED",
+                    "SMART v2.2.0 granted scopes do not permit this operation.",
                 ),
                 InteropDomainError::PersistenceUnavailable => (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -138,13 +146,6 @@ struct YakapStatusPreview {
     packages: &'static [&'static str],
 }
 
-#[derive(Debug, Serialize)]
-struct FhirResourcePreview {
-    module: &'static str,
-    tenant_id: TenantId,
-    resource_id: String,
-}
-
 /// Builds the nested Axum 0.8 router for `his-interop` (`/api/v1/interop/...`).
 pub fn router() -> Router {
     Router::new()
@@ -152,7 +153,7 @@ pub fn router() -> Router {
         .route("/.well-known/smart-configuration", get(smart_configuration))
         .route("/metadata", get(capability_statement))
         .route("/yakap/status", get(yakap_status))
-        .route("/fhir/{id}", get(get_fhir_resource))
+        .merge(fhir_r4::fhir_router())
 }
 
 async fn health() -> Json<ModuleHealth> {
@@ -205,36 +206,6 @@ async fn yakap_status(headers: HeaderMap) -> Result<Json<YakapStatusPreview>, Ap
         integration: "philhealth.yakap_v2",
         rollout_state: RolloutState::StagedMock,
         packages: &["KONSULTA", "GAMOT", "LABORATORYO", "SCREEN"],
-    }))
-}
-
-async fn get_fhir_resource(
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<FhirResourcePreview>, AppError> {
-    let raw_tenant = headers
-        .get(TENANT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let tenant_id = TenantId::parse(raw_tenant)
-        .context("failed to extract tenant context for FHIR resource")?;
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return Err(
-            anyhow::Error::new(InteropDomainError::InvalidFhirResourceId)
-                .context("invalid FHIR logical ID syntax")
-                .into(),
-        );
-    }
-
-    Ok(Json(FhirResourcePreview {
-        module: "his-interop",
-        tenant_id,
-        resource_id: id,
     }))
 }
 
@@ -295,7 +266,7 @@ mod tests {
         let response = router()
             .oneshot(
                 Request::builder()
-                    .uri("/fhir/Patient-123")
+                    .uri("/fhir/Patient/Patient-123")
                     .body(Body::empty())
                     .expect("request"),
             )

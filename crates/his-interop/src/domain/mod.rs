@@ -178,6 +178,63 @@ pub enum FhirCastEventType {
     ImagingStudyOpen,
 }
 
+/// Epic-aligned US Core v6.1.0+ FHIR R4 resource types exposed by `his-interop`.
+pub const EPIC_US_CORE_RESOURCES: &[&str] = &[
+    "Patient",
+    "Encounter",
+    "Condition",
+    "Observation",
+    "MedicationRequest",
+    "MedicationAdministration",
+    "AllergyIntolerance",
+    "DiagnosticReport",
+    "DocumentReference",
+    "Specimen",
+    "Device",
+];
+
+/// Returns `true` when `resource_type` is an allowed Epic-aligned FHIR R4 resource.
+#[must_use]
+pub fn is_supported_fhir_resource(resource_type: &str) -> bool {
+    EPIC_US_CORE_RESOURCES.contains(&resource_type)
+}
+
+/// FHIR R4 Searchset `Bundle` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FhirBundle {
+    #[serde(rename = "resourceType")]
+    pub resource_type: &'static str,
+    #[serde(rename = "type")]
+    pub bundle_type: &'static str,
+    pub total: usize,
+    pub entry: Vec<serde_json::Value>,
+}
+
+/// CDS Hooks card returned by `/cds-services/{hook_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdsHooksCard {
+    pub summary: String,
+    pub indicator: &'static str,
+    pub suggestions: Vec<CdsHooksSuggestion>,
+}
+
+/// Inbound CDS Hooks request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdsHooksRequest {
+    pub hook: String,
+    #[serde(rename = "hookInstance")]
+    pub hook_instance: String,
+    pub context: serde_json::Value,
+}
+
+/// FHIRcast WebSocket/event synchronization notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FhirCastNotification {
+    pub topic: String,
+    pub event: FhirCastEventType,
+    pub context_resource_id: String,
+}
+
 /// Async FHIR Bulk `$export` (`Group/{id}/$export`) NDJSON request model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BulkExportRequest {
@@ -356,6 +413,12 @@ pub enum InteropDomainError {
     InvalidYakapTranche,
     #[error("invalid FHIR resource identifier")]
     InvalidFhirResourceId,
+    #[error("unsupported FHIR R4 resource type")]
+    UnsupportedFhirResource,
+    #[error("SMART v2.2.0 scope does not permit this FHIR operation")]
+    SmartScopeDenied,
+    #[error("Bulk FHIR $export requires Prefer: respond-async header")]
+    InvalidBulkExportPrefer,
     #[error("interop persistence unavailable")]
     PersistenceUnavailable,
 }
